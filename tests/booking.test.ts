@@ -39,8 +39,23 @@ function makeEvent(capacity: number, startsAt = Date.now() + 24 * HOUR): number 
   return r.event.id;
 }
 
+/** Lowest seat nobody holds (like a person picking the first free seat on the map), or null. */
+function firstFreeSeat(eventId: number): number | null {
+  const { capacity } = db.prepare("SELECT capacity FROM events WHERE id = ?").get(eventId) as { capacity: number };
+  const taken = new Set(
+    (
+      db
+        .prepare("SELECT seat FROM registrations WHERE event_id = ? AND status IN ('held', 'confirmed')")
+        .all(eventId) as { seat: number }[]
+    ).map((r) => r.seat)
+  );
+  for (let seat = 1; seat <= capacity; seat++) if (!taken.has(seat)) return seat;
+  return null;
+}
+
 function mustSignup(eventId: number, name: string, now?: number) {
-  const r = signup(db, eventId, { name, email: `${name.toLowerCase()}@example.com` }, now);
+  const seat = firstFreeSeat(eventId);
+  const r = signup(db, eventId, { name, email: `${name.toLowerCase()}@example.com`, seat }, now);
   if (!r.ok) throw new Error(`${name}: ${r.message}`);
   return r;
 }
@@ -77,7 +92,8 @@ describe("concurrency", () => {
     const workers: Worker[] = [];
     for (let w = 0; w < WORKERS; w++) {
       const worker = new Worker(workerFile, {
-        workerData: { dbFile, eventId, count: PER_WORKER, worker: w, startFlag, bookingUrl },
+        // Every worker goes for the same 3 free seats (3, 4, 5), so they collide on purpose.
+        workerData: { dbFile, eventId, count: PER_WORKER, worker: w, startFlag, bookingUrl, seats: [3, 4, 5] },
       });
       workers.push(worker);
       let ready!: () => void;
@@ -98,16 +114,24 @@ describe("concurrency", () => {
     await Promise.all(workers.map((w) => w.terminate()));
 
     expect(results).toHaveLength(WORKERS * PER_WORKER);
-    expect(results.filter((r) => r.startsWith("error"))).toEqual([]);
+    // Losers either hit a seat someone just took, or (once full) join the waitlist. Nothing else.
+    expect(results.filter((r) => r.startsWith("error") && r !== "error:seat_taken")).toEqual([]);
     expect(results.filter((r) => r === "held")).toHaveLength(3);
     expect(taken(eventId)).toBe(capacity);
-    expect(countStatus(eventId, "waitlisted")).toBe(WORKERS * PER_WORKER - 3);
+    const waitlisted = results.filter((r) => r === "waitlisted").length;
+    expect(countStatus(eventId, "waitlisted")).toBe(waitlisted);
+
+    // Every seat 1..5 has exactly one person.
+    const seats = (
+      db
+        .prepare("SELECT seat FROM registrations WHERE event_id = ? AND status IN ('held', 'confirmed') ORDER BY seat")
+        .all(eventId) as { seat: number }[]
+    ).map((r) => r.seat);
+    expect(seats).toEqual([1, 2, 3, 4, 5]);
 
     // Waitlist positions are a clean 1..N sequence.
     const view = getEventPublic(db, eventId)!;
-    expect(view.waitlist.map((w) => w.position)).toEqual(
-      Array.from({ length: WORKERS * PER_WORKER - 3 }, (_, i) => i + 1)
-    );
+    expect(view.waitlist.map((w) => w.position)).toEqual(Array.from({ length: waitlisted }, (_, i) => i + 1));
   }, 30_000);
 });
 
@@ -158,7 +182,7 @@ describe("seat hold + mock checkout", () => {
   it("an expired hold is released to the next waitlisted person in FIFO order", () => {
     const eventId = makeEvent(1);
     const t = Date.now();
-    const ann = mustSignup(eventId, "Ann", t); // holds the only seat
+    const ann = mustSignup(eventId, "Ann", t); // holds the only seat (A1)
     const ben = mustSignup(eventId, "Ben", t + 1);
     const cat = mustSignup(eventId, "Cat", t + 2);
     expect(ann.status).toBe("held");
@@ -170,7 +194,8 @@ describe("seat hold + mock checkout", () => {
     // After expiry, any read releases the hold lazily: Ann expires, Ben (first in line) gets the seat.
     const after = t + holdDurationMs();
     const view = getEventPublic(db, eventId, after)!;
-    expect(view.attendees).toEqual([{ id: ben.registrationId, name: "Ben", status: "held" }]);
+    // Ben gets Ann's exact seat back as a hold.
+    expect(view.attendees).toEqual([{ id: ben.registrationId, name: "Ben", status: "held", seat: 1 }]);
     expect(view.waitlist.map((w) => w.name)).toEqual(["Cat"]);
     expect(getRegistrationByToken(db, ann.token, after)!.registration.status).toBe("expired");
     const benView = getRegistrationByToken(db, ben.token, after)!;
@@ -194,7 +219,7 @@ describe("seat hold + mock checkout", () => {
     const t = Date.now();
     mustSignup(eventId, "Ann", t);
     const ben = mustSignup(eventId, "Ben", t + 1);
-    const newcomer = signup(db, eventId, { name: "Zed", email: "zed@example.com" }, t + holdDurationMs() + 5);
+    const newcomer = signup(db, eventId, { name: "Zed", email: "zed@example.com", seat: 1 }, t + holdDurationMs() + 5);
     expect(newcomer).toMatchObject({ ok: true, status: "waitlisted", position: 1 });
     expect(getRegistrationByToken(db, ben.token, t + holdDurationMs() + 6)!.registration.status).toBe("held");
   });
@@ -208,12 +233,39 @@ describe("seat hold + mock checkout", () => {
   });
 });
 
+describe("seat selection", () => {
+  it("a seat can only be held by one person; others must pick a free seat", () => {
+    const eventId = makeEvent(3);
+    expect(signup(db, eventId, { name: "Ann", email: "ann@example.com", seat: 2 })).toMatchObject({ ok: true, seat: 2 });
+    expect(signup(db, eventId, { name: "Ben", email: "ben@example.com", seat: 2 })).toMatchObject({
+      ok: false,
+      error: "seat_taken",
+    });
+    expect(signup(db, eventId, { name: "Ben", email: "ben@example.com", seat: 3 })).toMatchObject({ ok: true, seat: 3 });
+
+    // The public seat map shows which seats are taken, without any names or emails.
+    expect(getEventPublic(db, eventId)!.occupied).toEqual([
+      { seat: 2, state: "held" },
+      { seat: 3, state: "held" },
+    ]);
+  });
+
+  it("an expired hold frees the seat for anyone when nobody is waiting", () => {
+    const eventId = makeEvent(2);
+    const t = Date.now();
+    mustSignup(eventId, "Ann", t); // seat 1
+    const later = t + holdDurationMs();
+    expect(getEventPublic(db, eventId, later)!.occupied).toEqual([]);
+    expect(signup(db, eventId, { name: "Ben", email: "ben@example.com", seat: 1 }, later)).toMatchObject({ ok: true, seat: 1 });
+  });
+});
+
 describe("duplicates", () => {
   it("rejects a second active signup with the same email (case-insensitive, trimmed)", () => {
     const eventId = makeEvent(5);
-    expect(signup(db, eventId, { name: "Ann", email: "ann@example.com" }).ok).toBe(true);
+    expect(signup(db, eventId, { name: "Ann", email: "ann@example.com", seat: 1 }).ok).toBe(true);
 
-    const dup = signup(db, eventId, { name: "Ann again", email: "  ANN@Example.COM " });
+    const dup = signup(db, eventId, { name: "Ann again", email: "  ANN@Example.COM ", seat: 2 });
     expect(dup).toMatchObject({ ok: false, error: "duplicate" });
     expect(countStatus(eventId, "held", "confirmed", "waitlisted")).toBe(1);
   });
@@ -222,7 +274,7 @@ describe("duplicates", () => {
     const eventId = makeEvent(5);
     const first = mustSignup(eventId, "Ann");
     expect(cancel(db, first.token).ok).toBe(true);
-    expect(signup(db, eventId, { name: "Ann", email: "ann@example.com" }).ok).toBe(true);
+    expect(signup(db, eventId, { name: "Ann", email: "ann@example.com", seat: 1 }).ok).toBe(true);
   });
 });
 
@@ -261,11 +313,14 @@ describe("validation", () => {
   it("rejects bad signup input and signups for past events", () => {
     const eventId = makeEvent(3);
     expect(signup(db, eventId, { name: "", email: "nope" })).toMatchObject({ ok: false, error: "invalid_input" });
-    expect(signup(db, 9999, { name: "Ann", email: "ann@example.com" })).toMatchObject({ error: "not_found" });
+    expect(signup(db, 9999, { name: "Ann", email: "ann@example.com", seat: 1 })).toMatchObject({ error: "not_found" });
+    // Seats are left, so a seat must be picked, and it must exist.
+    expect(signup(db, eventId, { name: "Ann", email: "ann@example.com" })).toMatchObject({ error: "invalid_input" });
+    expect(signup(db, eventId, { name: "Ann", email: "ann@example.com", seat: 4 })).toMatchObject({ error: "invalid_input" });
 
     const now = Date.now();
     const soon = makeEvent(3, now + 1000);
-    expect(signup(db, soon, { name: "Ann", email: "ann@example.com" }, now + 2000)).toMatchObject({
+    expect(signup(db, soon, { name: "Ann", email: "ann@example.com", seat: 1 }, now + 2000)).toMatchObject({
       ok: false,
       error: "event_past",
     });

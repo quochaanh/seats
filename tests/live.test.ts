@@ -33,7 +33,7 @@ describe("real-time updates", () => {
     const seen: number[] = [];
     const off = onBookingChange((id) => seen.push(id));
 
-    const ann = signup(db, eventId, { name: "Ann", email: "ann@example.com" });
+    const ann = signup(db, eventId, { name: "Ann", email: "ann@example.com", seat: 1 });
     expect(seen).toEqual([eventId]);
 
     // Rejected writes change nothing, so nothing is announced.
@@ -53,7 +53,7 @@ describe("real-time updates", () => {
     const eventId = makeEvent(1);
     startLive(db);
 
-    const ann = signup(db, eventId, { name: "Ann", email: "ann@example.com" }); // holds the only seat
+    const ann = signup(db, eventId, { name: "Ann", email: "ann@example.com", seat: 1 }); // holds the only seat
     const ben = signup(db, eventId, { name: "Ben", email: "ben@example.com" }); // waitlisted
     if (!ann.ok || !ben.ok) throw new Error("signup failed");
 

@@ -21,6 +21,7 @@ for (let i = 0; i < workerData.count; i++) {
   const r = signup(db, workerData.eventId, {
     name: `Worker ${workerData.worker} #${i}`,
     email: `w${workerData.worker}-${i}@example.com`,
+    seat: workerData.seats[(workerData.worker + i) % workerData.seats.length],
   });
   results.push(r.ok ? r.status : `error:${r.error}`);
 }

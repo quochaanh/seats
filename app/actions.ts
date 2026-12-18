@@ -38,7 +38,7 @@ export async function createEventAction(_prev: FormState, fd: FormData): Promise
 export async function signupAction(_prev: FormState, fd: FormData): Promise<FormState> {
   const values = { name: str(fd, "name"), email: str(fd, "email") };
   const eventId = Number(str(fd, "eventId"));
-  const r = signup(getDb(), eventId, values);
+  const r = signup(getDb(), eventId, { ...values, seat: str(fd, "seat") });
   if (!r.ok) return { error: r.message, fieldErrors: r.fieldErrors, values };
   // The private status page doubles as the result screen.
   redirect(`/r/${r.token}?new=1`);

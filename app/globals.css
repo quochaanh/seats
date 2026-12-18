@@ -135,3 +135,37 @@ tr.past td { color: var(--muted); }
 .methods legend { font-weight: 500; padding: 0 4px; }
 .form label.method { display: flex; align-items: center; gap: 8px; font-weight: 400; cursor: pointer; }
 .method input { width: auto; }
+
+/* Seat map */
+.form-wide { max-width: none; }
+.form-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; max-width: 620px; }
+.seat-map { display: grid; gap: 12px; justify-items: center; overflow-x: auto; padding: 4px 0; }
+.stage {
+  width: min(420px, 90%); text-align: center; font-size: 0.75rem; letter-spacing: 0.3em; text-transform: uppercase;
+  color: var(--muted); border-bottom: 3px solid var(--border); padding-bottom: 4px;
+}
+.seat-rows { display: grid; gap: 6px; }
+.seat-row { display: flex; align-items: center; gap: 6px; }
+.row-name { width: 2em; text-align: right; color: var(--muted); font-size: 0.8rem; font-weight: 600; }
+.seat {
+  width: 32px; height: 30px; border-radius: 7px 7px 4px 4px; border: 1.5px solid;
+  font: inherit; font-size: 0.75rem; font-weight: 600; padding: 0; display: inline-flex;
+  align-items: center; justify-content: center;
+}
+button.seat:not(:disabled) { cursor: pointer; }
+button.seat:disabled { cursor: not-allowed; }
+.seat-free { background: #fff; border-color: #9fd3b4; color: var(--ok); }
+button.seat-free:not(:disabled):hover { background: #e5f4eb; }
+.seat-selected { background: var(--accent); border-color: var(--accent); color: #fff; }
+.seat-held { background: #fff3e0; border-color: #f0b35a; color: var(--warn); }
+.seat-confirmed { background: #e9e9ee; border-color: #c9c9d2; color: #9a9aa3; }
+.seat-mine { background: var(--accent); border-color: #1d3fae; color: #fff; box-shadow: 0 0 0 3px #c9d6fb; }
+button.seat:disabled.seat-free { opacity: 1; }
+.seat-legend { list-style: none; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 18px; padding: 0; margin: 4px 0 0; font-size: 0.85rem; }
+.seat-legend li { display: inline-flex; align-items: center; gap: 6px; }
+.seat-legend .seat { width: 18px; height: 16px; font-size: 0; }
+.selected-seat { margin: 0; }
+@media (max-width: 640px) {
+  .form-row-2 { grid-template-columns: 1fr; }
+  .seat { width: 26px; height: 26px; font-size: 0.7rem; }
+}

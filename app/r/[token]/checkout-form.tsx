@@ -27,10 +27,10 @@ export function CheckoutForm({ token, methods }: { token: string; methods: [stri
       </fieldset>
       <p className="muted small">
         Demo checkout: nothing is charged and no card or bank details are collected. Any choice confirms
-        your seat.
+        your seat at once.
       </p>
       <button type="submit" className="btn" disabled={pending}>
-        {pending ? "Confirming…" : "Confirm my seat"}
+        {pending ? "Paying…" : "Pay and confirm my seat"}
       </button>
     </form>
   );

@@ -1,10 +1,12 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
-import { getEventOrganizer, PAYMENT_METHODS, type OrganizerAttendee } from "@/lib/booking";
+import { getEventOrganizer, holdDurationMs, PAYMENT_METHODS, type OrganizerAttendee } from "@/lib/booking";
 import { getDb } from "@/lib/db";
 import { formatDateTime, parseId } from "@/lib/format";
+import { durationLabel, seatLabel } from "@/lib/seats";
 import { LiveRefresh } from "@/app/components/live-refresh";
+import { SeatMap } from "@/app/components/seat-map";
 import { SeatStats } from "@/app/components/seat-stats";
 
 function StatusCell({ r }: { r: OrganizerAttendee }) {
@@ -58,6 +60,17 @@ export default async function OrganizerEventPage({
       </p>
 
       <section className="card">
+        <h2>Seat map</h2>
+        <p className="muted small">Hover a seat to see who has it.</p>
+        <SeatMap
+          capacity={event.capacity}
+          occupied={attendees.map((a) => ({ seat: a.seat!, state: a.status as "held" | "confirmed" }))}
+          names={Object.fromEntries(attendees.map((a) => [a.seat!, `${a.name} (${a.email})`]))}
+          holdLabel={durationLabel(holdDurationMs())}
+        />
+      </section>
+
+      <section className="card">
         <h2>Seats ({attendees.length})</h2>
         {attendees.length === 0 ? (
           <p className="muted">No one yet.</p>
@@ -66,6 +79,7 @@ export default async function OrganizerEventPage({
             <table>
               <thead>
                 <tr>
+                  <th>Seat</th>
                   <th>Name</th>
                   <th>Email</th>
                   <th>Signed up</th>
@@ -75,6 +89,9 @@ export default async function OrganizerEventPage({
               <tbody>
                 {attendees.map((r) => (
                   <tr key={r.id}>
+                    <td>
+                      <strong>{seatLabel(r.seat!)}</strong>
+                    </td>
                     <td>
                       {r.name}
                       {r.promoted_at && (

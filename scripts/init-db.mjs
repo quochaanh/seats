@@ -47,26 +47,31 @@ const insertEvent = db.prepare(
 );
 const insertReg = db.prepare(`
   INSERT INTO registrations
-    (event_id, name, email, email_norm, status, token_hash, created_at, payment_method, confirmed_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    (event_id, name, email, email_norm, status, seat, token_hash, created_at, hold_expires_at, payment_method, confirmed_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
 const METHODS = ["venue", "bank_transfer", "card"];
+const HOLD_MS = (Number(process.env.SEATS_HOLD_SECONDS) > 0 ? Number(process.env.SEATS_HOLD_SECONDS) : 300) * 1000;
 
 const links = [];
 
-function addPeople(eventId, capacity, people) {
-  people.forEach(([name, email], i) => {
+// people: [name, email, seat | null, "confirmed" | "held" | "waitlisted"]
+function addPeople(eventId, people) {
+  people.forEach(([name, email, seat, status], i) => {
     const token = randomBytes(24).toString("base64url");
     const hash = createHash("sha256").update(token).digest("hex");
-    // Seeded seat holders have already finished the mock checkout.
-    const status = i < capacity ? "confirmed" : "waitlisted";
     // Spread signup times a few minutes apart, oldest first.
     const createdAt = now - (people.length - i) * 5 * MIN;
-    const method = status === "confirmed" ? METHODS[i % METHODS.length] : null;
-    const confirmedAt = status === "confirmed" ? createdAt + MIN : null;
+    const confirmed = status === "confirmed";
     const e = email.trim();
-    insertReg.run(eventId, name, e, e.toLowerCase(), status, hash, createdAt, method, confirmedAt);
-    links.push(`  event ${eventId}  ${status.padEnd(10)} ${name.padEnd(16)} /r/${token}`);
+    insertReg.run(
+      eventId, name, e, e.toLowerCase(), status, seat, hash, createdAt,
+      status === "held" ? now + HOLD_MS : null, // a live hold, so the seat map shows every colour
+      confirmed ? METHODS[i % METHODS.length] : null,
+      confirmed ? createdAt + MIN : null
+    );
+    const where = seat ? `seat ${seat}` : "";
+    links.push(`  event ${eventId}  ${status.padEnd(10)} ${where.padEnd(8)} ${name.padEnd(16)} /r/${token}`);
   });
 }
 
@@ -74,43 +79,48 @@ function seedEvent({ title, inDays, hour, capacity, people }) {
   const d = new Date(now + inDays * DAY);
   d.setHours(hour, 0, 0, 0);
   const { lastInsertRowid } = insertEvent.run(title, d.getTime(), capacity, now - DAY);
-  addPeople(Number(lastInsertRowid), capacity, people);
+  addPeople(Number(lastInsertRowid), people);
 }
 
+const NAMES = [
+  "Alice Nguyen", "Bao Tran", "Chloe Martin", "Dan Pham", "Emma Wilson", "Farid Haddad",
+  "Giang Le", "Hana Sato", "Ivan Petrov", "Julia Costa", "Khoa Vo", "Lena Fischer",
+  "Minh Do", "Nora Ali", "Oscar Diaz",
+];
+let nextName = 0;
+const person = (seat, status) => {
+  const name = NAMES[nextName++ % NAMES.length];
+  return [name, `${name.split(" ")[0].toLowerCase()}@example.com`, seat, status];
+};
+
 db.transaction(() => {
-  // Has seats left.
+  // Seats left, plus one seat currently held (amber on the map) for 5 minutes.
   seedEvent({
     title: "Intro to TypeScript workshop",
     inDays: 7,
     hour: 18,
     capacity: 20,
-    people: [
-      ["Alice Nguyen", "alice@example.com"],
-      ["Bao Tran", "bao@example.com"],
-      ["Chloe Martin", "chloe@example.com"],
-    ],
+    people: [person(4, "confirmed"), person(5, "confirmed"), person(15, "confirmed"), person(6, "held")],
   });
-  // Already full, with a waitlist.
+  // Every seat sold, with two people on the waitlist.
   seedEvent({
     title: "Rooftop networking night",
     inDays: 3,
     hour: 19,
-    capacity: 3,
+    capacity: 8,
     people: [
-      ["Dan Pham", "dan@example.com"],
-      ["Emma Wilson", "emma@example.com"],
-      ["Farid Haddad", "farid@example.com"],
-      ["Giang Le", "giang@example.com"],
-      ["Hana Sato", "hana@example.com"],
+      ...[1, 2, 3, 4, 5, 6, 7, 8].map((seat) => person(seat, "confirmed")),
+      person(null, "waitlisted"),
+      person(null, "waitlisted"),
     ],
   });
-  // One seat left: handy for trying the "last seat" path by hand.
+  // One seat left (A3): handy for trying the "last seat" path by hand.
   seedEvent({
     title: "Product design critique",
     inDays: 14,
     hour: 10,
-    capacity: 2,
-    people: [["Ivan Petrov", "ivan@example.com"]],
+    capacity: 6,
+    people: [1, 2, 4, 5, 6].map((seat) => person(seat, "confirmed")),
   });
 })();
 
