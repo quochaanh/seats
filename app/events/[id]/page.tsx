@@ -1,0 +1,72 @@
+import { notFound } from "next/navigation";
+import { connection } from "next/server";
+import { getEventPublic } from "@/lib/booking";
+import { getDb } from "@/lib/db";
+import { formatDateTime, parseId } from "@/lib/format";
+import { AutoRefresh } from "@/app/components/auto-refresh";
+import { SeatStats } from "@/app/components/seat-stats";
+import { SignupForm } from "./signup-form";
+
+export default async function EventPage({ params }: { params: Promise<{ id: string }> }) {
+  await connection();
+  const id = parseId((await params).id);
+  const data = id ? getEventPublic(getDb(), id) : null;
+  if (!data) notFound();
+  const { event, confirmed, waitlist } = data;
+  const isPast = event.starts_at <= Date.now();
+
+  return (
+    <>
+      <AutoRefresh />
+      <h1>{event.title}</h1>
+      <p className="muted">{formatDateTime(event.starts_at)}</p>
+      <SeatStats event={event} />
+
+      <section className="card">
+        {isPast ? (
+          <p className="muted">This event has already started. Signups are closed.</p>
+        ) : (
+          <>
+            <h2>{event.is_full ? "Join the waitlist" : "Sign up"}</h2>
+            {event.is_full && (
+              <p className="muted">
+                This event is full. Join the waitlist and you will be moved in automatically, in order,
+                when someone cancels.
+              </p>
+            )}
+            <SignupForm eventId={event.id} isFull={event.is_full} />
+          </>
+        )}
+      </section>
+
+      <div className="columns">
+        <section className="card">
+          <h2>Attending ({confirmed.length})</h2>
+          {confirmed.length === 0 ? (
+            <p className="muted">Nobody yet. Be the first.</p>
+          ) : (
+            <ul className="people">
+              {confirmed.map((p) => (
+                <li key={p.id}>{p.name}</li>
+              ))}
+            </ul>
+          )}
+        </section>
+        <section className="card">
+          <h2>Waitlist ({waitlist.length})</h2>
+          {waitlist.length === 0 ? (
+            <p className="muted">No one is waiting.</p>
+          ) : (
+            <ol className="people">
+              {waitlist.map((p) => (
+                <li key={p.id}>
+                  <span className="pos">#{p.position}</span> {p.name}
+                </li>
+              ))}
+            </ol>
+          )}
+        </section>
+      </div>
+    </>
+  );
+}
