@@ -10,7 +10,8 @@
     "start": "next start",
     "reset": "node scripts/init-db.mjs --reset",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "demo": "npm install && npm run dev"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",

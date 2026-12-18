@@ -1,30 +1,17 @@
-# Part 1 answers
+# Part 1: Written answers
 
-## Question 1
+## 1. Describe a time the requirements were unclear. What did you do?
+At MoMo, several teams shared one portal. During incidents or meetings, nobody could be sure which version of each team's module was live: one was mid-deploy, another was waiting on an API from a third team, another was still on an old version. Getting the real status meant asking each team. I was asked to "solve this", with no further spec. Before proposing anything, I asked each team how and where they deployed, what stack constraints they had, and whether we should keep the existing entry point or create a new one. I also found they used different frameworks (React, Angular, Vue 2 and Vue 3). I then researched micro-frontend approaches (Module Federation, single-spa, iframes, Shadow DOM), built small prototypes, and chose single-spa because it was the simplest to integrate and easiest for every team to understand. As a result, all portals now live under one shared shell, so nobody has to jump between portals to check what is deployed, and each team deploys independently without waiting on the others.
 
-<!-- Question text -->
+## 2. Tell us about a time AI-generated code was wrong or risky. How did you catch it and what did you do?
+While building a multi-tenant storefront editor with Claude, the AI hardcoded a list of trusted domains in the backend to decide which origins could request editor access. It worked for the demo, but tenant settings are dynamic, so every new merchant would need a code change and a deploy, and the list would drift from the real tenant data: a new merchant would be blocked until the next release, and a removed merchant's domain would stay trusted, which is a security risk, not just an inconvenience. I caught it by reading the AI's reasoning and the diff before integrating, not from a failing test. A logic flaw like this doesn't surface automatically. I rejected it and replaced it with an auth function that checks the request's domain against the tenant settings table, so access always follows the current tenant data, with no code change per merchant.
 
-<!-- Answer -->
+## 3. What is the fastest you have shipped something real? What did you choose to skip or defer to get there?
+We shipped a feature that lets merchants build their own mobile app in about one week, and it is running in production today. A merchant registers an app name and package name, the app is built through Expo with their private key, and booking is the first feature in it. To hit that timeline we skipped iOS, because TestFlight testing was heavier than expected and needs an Apple Developer account. We also deferred ordering, because the payment configuration did not yet allow payments inside the mobile app. Booking across all devices gave merchants the most value at that point.
 
-## Question 2
-
-<!-- Question text -->
-
-<!-- Answer -->
-
-## Question 3
-
-<!-- Question text -->
-
-<!-- Answer -->
-
-## Question 4
-
-<!-- Question text -->
-
-<!-- Answer -->
+## 4. How do you keep quality high when AI makes it easy to produce a lot of code quickly?
+I put the rules into the project so the AI must follow them, not just my memory. Before any task, the AI has to read our conventions and Claude Code skills. These cover how logic is implemented, which shared components to use (our ui-system, plus smaller modules like receipt-ui and private-components), how to integrate with the backend and declare schemas, Phoenix conventions, and our domain terms (order, reservation, deal) so naming stays consistent. Rules are also set per feature. After that, I review the AI's reasoning and output the way I would review a teammate's pull request.
 
 ## Links
-
-- Repository: https://github.com/quochaanh/seats
-- 
+- https://go.zumwhere.vn/
+- Most of my recent work is private (company code). I am a Staff Engineer on ZumWhere, a restaurant booking platform, working across the stack (Next.js, Node.js, Elixir/Phoenix, Google Cloud Run, an MCP server for AI agents).

@@ -78,3 +78,8 @@ Short log of places where the AI assistant was unsure, made an assumption, or wa
 - Mistake caught during the browser check: I ran `npm run reset` while the dev server was running. The server kept its connection to the deleted file and served stale data. Restarted the server and added a note to the README.
 - Fixed after the browser check: the legend said "max 5 min" even with a 30-second hold (now uses the configured duration); a full event showed no seat map at all (now shows it read-only, so late visitors see why they are waitlisted).
 - Checked in Chrome (30 s hold): two tabs on the same event; tab 1 selected A9 without submitting, tab 2 held A9 → tab 1 turned A9 amber at once, cleared the selection and showed "Seat A9 was just taken". After 30 s without payment A9 turned free again and tab 2 showed "Your seat hold expired". Then: hold A7 → pay → "You're confirmed: seat A7"; organizer map and table show seats, holds and payment methods; full event shows a read-only map and the waitlist. No console errors.
+
+## Packaging and submission
+- Added `npm run demo` (= `npm install && npm run dev`): npm can run a script before `node_modules` exists, so a reviewer needs one command. Checked on a clean copy containing only the tracked files: installed, seeded and served every page in about 5 s.
+- `ANSWERS.md` holds the user's own Part 1 answers, pasted verbatim. On the user's request I edited only answer 2: named it a "storefront" editor and spelled out the security risk of a hardcoded domain list (a removed merchant's domain stays trusted). Facts unchanged.
+- README "AI usage notes" and "Time spent" were written at the user's request, from this log and from folder/commit timestamps.

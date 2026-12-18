@@ -8,9 +8,21 @@ Stack: Next.js (App Router) + TypeScript, SQLite via better-sqlite3, Vitest. Pla
 
 Part 1 answers: see [ANSWERS.md](ANSWERS.md).
 
+## Quick start (one command)
+
+Requires Node.js **22.18 or newer** (developed on Node 24). From the project folder (git clone or the unzipped package):
+
+```bash
+npm run demo
+```
+
+This installs dependencies, creates the SQLite database with seed data, and starts the app at **http://localhost:3000**. Nothing else is needed: no Docker, no database server, no environment variables. Open the same event in two browser tabs to see seats update live.
+
+Tip: `SEATS_HOLD_SECONDS=60 npm run demo` shortens the seat hold from 5 minutes to 60 seconds, so you can watch a hold expire and the seat being released.
+
 ## How to run
 
-Requires Node.js **22.18 or newer** (developed on Node 24).
+The same thing in two steps:
 
 ```bash
 npm install
@@ -21,6 +33,7 @@ npm run dev        # http://localhost:3000
 
 | Command | What it does |
 | --- | --- |
+| `npm run demo` | `npm install` + `npm run dev` in one command |
 | `npm run dev` | Create DB + seed if missing, then start the dev server |
 | `npm run reset` | Delete the DB and recreate schema + seed data |
 | `npm test` | Run the Vitest suite against `lib/booking.ts` (fresh temp DB per test) |
@@ -156,8 +169,21 @@ No separate worker process is needed; the timer lives in the web server process.
 
 ## Time spent
 
-_To be filled in by the author._
+About **1 h 06 min** of building, measured from project creation (09:06) to the final commit (10:12) on the same day, well within the 3-hour limit. That covers the brief's core, tests, README, the extra feature, the switch to live updates and the seat map. Reading the brief and writing the Part 1 answers came on top of that and were not timed.
 
 ## AI usage notes
 
-_To be filled in by the author._
+I built this with Claude Code as a pair: I wrote a detailed working prompt (stack, correctness rules, tests, step-by-step plan, "stop after each step"), reviewed each step before committing, and made the product calls. A running log of assumptions, corrections and checks is in [NOTES-AI.md](NOTES-AI.md). The moments where I rejected or changed what the AI produced:
+
+1. **It cited a requirement that wasn't in the brief, to justify polling.** When I asked whether the app was real-time, the AI said the brief allowed "simple polling, no websockets" and recommended keeping 5-second polling. I asked where the brief said that. It turned out the line came from my own working prompt, not from the MOVIQ brief, which says nothing about real-time. More importantly, polling was the wrong fit for timed seat holds: a promoted person would learn about their hold up to 5 seconds late (or never, in a background tab), and expiry only happened when someone loaded a page. I rejected it and had it build Server-Sent Events (pushed after each committed change) plus a server-side timer that releases each hold exactly when it expires. Measured afterwards: hold ended 09:44:58.637, next person promoted 09:44:58.688.
+
+2. **I replaced its "match the brief literally" proposal with a different product model.** After I pointed it at the PDF, the AI noticed the brief says "if there is room they are confirmed" and proposed confirming direct signups immediately and using the hold only for people promoted from the waitlist. That would have passed the brief, but it is not how people book seats. I chose a cinema-style model instead: a seat map with a colour legend; you can only pick free seats; held seats (someone is paying) and sold seats are blocked; picking a seat holds it for 5 minutes; paying locks it; not paying releases it so a good seat goes back to others. I kept the brief's automatic promotion for the waitlist, and documented the deliberate change in "Extra feature".
+
+3. **A "fact" in the README went stale, and I made it re-run the check instead of reusing the sentence.** Earlier, breaking the transaction on purpose made the concurrency test oversell (8 people, 3 seats), and the README said so. After the seat model added a unique `(event_id, seat)` index, I asked for the break-on-purpose checks to be run again. The result changed: without the transaction the unique index alone still prevents overselling, and only removing both oversells. The README now says exactly that, with two independent guards. In the same spirit, it once reported "13/13 tests" when the real count was 12; counts in this README come from actual runs.
+
+**What I didn't trust and checked:**
+- *The concurrency test itself.* A test that calls `signup()` in a loop on one SQLite connection runs everything one after another and proves nothing. I required real parallel writers (6 worker threads, each with its own connection, released at a barrier), then broke the code on purpose (no transaction, deferred `BEGIN`, no unique index) to confirm the test fails when it should.
+- *The expiry timer test:* disabled the timer and confirmed the test fails.
+- *"It works":* every UI step was clicked through in a real browser (two tabs racing for the same seat, a hold expiring, a waitlisted person promoted live, mock payment, organizer view) with the browser console checked for errors.
+- *"It runs for the reviewer":* fresh `git clone` → install → seed → tests → production build, and the zip package started with one command on a clean folder.
+- *Privacy:* a test asserts the public event data never contains an email, and the live-update stream sends bare "changed" pings with no data.
