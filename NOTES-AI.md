@@ -30,3 +30,9 @@ Short log of places where the AI assistant was unsure, made an assumption, or wa
 - Assumption: dates are shown in the server's timezone (same machine in this local demo). The create form converts the `datetime-local` value to ISO in the browser, so the stored time is correct.
 - Assumption: the public list shows only upcoming events; the organizer list shows all events, with started ones greyed out.
 - Checked by hand in Chrome: confirmed signup, duplicate email (different case + spaces) rejected, full event → waitlist #1, cancel in one tab → the waitlisted person's page switched to "You're confirmed" by itself, create-event validation errors, create event, organizer tables with emails. No browser console errors.
+
+## Step 4: README + ANSWERS template
+- I did not have the Part 1 question texts, so `ANSWERS.md` uses headings "Question 1–4" with placeholders for the question and answer. Links has the repo URL and an empty line.
+- Added `"engines": { "node": ">=22.18" }`: the concurrency test loads `lib/booking.ts` in worker threads with Node's built-in type stripping, which is on by default only from Node 22.18 / 23.6. The app itself does not depend on it.
+- Checked a fresh `git clone` → `npm install` → `npm run dev` → `npm test` in a temp folder: seed created, pages served, 9/9 tests pass. npm prints an advisory "allow-scripts" warning for `fsevents` (an optional macOS dependency of Vitest); I left it alone.
+- "Time spent" and "AI usage notes" in the README are placeholders for you.
