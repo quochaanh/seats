@@ -3,7 +3,7 @@
 // Thin adapters between HTML forms and lib/booking.ts. All rules live in the module;
 // these only read FormData, call it, and decide where to go next.
 import { redirect } from "next/navigation";
-import { cancel, createEvent, signup } from "@/lib/booking";
+import { cancel, checkout, createEvent, signup } from "@/lib/booking";
 import { getDb } from "@/lib/db";
 
 export type FormState =
@@ -48,5 +48,12 @@ export async function cancelAction(_prev: FormState, fd: FormData): Promise<Form
   const token = str(fd, "token");
   const r = cancel(getDb(), token);
   if (!r.ok) return { error: r.message };
+  redirect(`/r/${token}`);
+}
+
+export async function checkoutAction(_prev: FormState, fd: FormData): Promise<FormState> {
+  const token = str(fd, "token");
+  const r = checkout(getDb(), token, str(fd, "method"));
+  if (!r.ok) return { error: r.message, fieldErrors: r.fieldErrors };
   redirect(`/r/${token}`);
 }

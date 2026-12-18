@@ -13,20 +13,30 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const dbPath = resolve(root, process.env.SEATS_DB_PATH ?? "data/seats.db");
-const reset = process.argv.includes("--reset");
+const schemaSql = readFileSync(resolve(root, "db/schema.sql"), "utf8");
+const schemaVersion = Number(/PRAGMA user_version = (\d+)/.exec(schemaSql)?.[1] ?? 0);
+let reset = process.argv.includes("--reset");
 
+if (!reset && existsSync(dbPath)) {
+  const existing = new Database(dbPath, { readonly: true });
+  const version = existing.pragma("user_version", { simple: true });
+  existing.close();
+  if (version === schemaVersion) {
+    console.log(`[db] ${dbPath} exists, skipping seed (use "npm run reset" to recreate)`);
+    process.exit(0);
+  }
+  console.log(`[db] schema changed (v${version} -> v${schemaVersion}), recreating local demo DB`);
+  reset = true;
+}
 if (reset) {
   for (const suffix of ["", "-wal", "-shm"]) rmSync(dbPath + suffix, { force: true });
-} else if (existsSync(dbPath)) {
-  console.log(`[db] ${dbPath} exists, skipping seed (use "npm run reset" to recreate)`);
-  process.exit(0);
 }
 
 mkdirSync(dirname(dbPath), { recursive: true });
 const db = new Database(dbPath);
 db.pragma("journal_mode = WAL");
 db.pragma("foreign_keys = ON");
-db.exec(readFileSync(resolve(root, "db/schema.sql"), "utf8"));
+db.exec(schemaSql);
 
 const now = Date.now();
 const DAY = 24 * 60 * 60 * 1000;
@@ -36,9 +46,11 @@ const insertEvent = db.prepare(
   "INSERT INTO events (title, starts_at, capacity, created_at) VALUES (?, ?, ?, ?)"
 );
 const insertReg = db.prepare(`
-  INSERT INTO registrations (event_id, name, email, email_norm, status, token_hash, created_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?)
+  INSERT INTO registrations
+    (event_id, name, email, email_norm, status, token_hash, created_at, payment_method, confirmed_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
+const METHODS = ["venue", "bank_transfer", "card"];
 
 const links = [];
 
@@ -46,11 +58,14 @@ function addPeople(eventId, capacity, people) {
   people.forEach(([name, email], i) => {
     const token = randomBytes(24).toString("base64url");
     const hash = createHash("sha256").update(token).digest("hex");
+    // Seeded seat holders have already finished the mock checkout.
     const status = i < capacity ? "confirmed" : "waitlisted";
     // Spread signup times a few minutes apart, oldest first.
     const createdAt = now - (people.length - i) * 5 * MIN;
+    const method = status === "confirmed" ? METHODS[i % METHODS.length] : null;
+    const confirmedAt = status === "confirmed" ? createdAt + MIN : null;
     const e = email.trim();
-    insertReg.run(eventId, name, e, e.toLowerCase(), status, hash, createdAt);
+    insertReg.run(eventId, name, e, e.toLowerCase(), status, hash, createdAt, method, confirmedAt);
     links.push(`  event ${eventId}  ${status.padEnd(10)} ${name.padEnd(16)} /r/${token}`);
   });
 }

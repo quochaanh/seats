@@ -27,7 +27,9 @@ export default async function OrganizerPage() {
                 <tr>
                   <th>Event</th>
                   <th>Starts</th>
+                  <th className="num">Taken</th>
                   <th className="num">Confirmed</th>
+                  <th className="num">Held</th>
                   <th className="num">Waiting</th>
                   <th />
                 </tr>
@@ -43,8 +45,10 @@ export default async function OrganizerPage() {
                       {e.starts_at <= now && <span className="muted small"> (started)</span>}
                     </td>
                     <td className="num">
-                      {e.confirmed_count} / {e.capacity}
+                      {e.taken_count} / {e.capacity}
                     </td>
+                    <td className="num">{e.confirmed_count}</td>
+                    <td className="num">{e.held_count}</td>
                     <td className="num">{e.waitlist_count}</td>
                     <td>
                       <SeatBadge event={e} />

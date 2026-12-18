@@ -36,3 +36,16 @@ Short log of places where the AI assistant was unsure, made an assumption, or wa
 - Added `"engines": { "node": ">=22.18" }`: the concurrency test loads `lib/booking.ts` in worker threads with Node's built-in type stripping, which is on by default only from Node 22.18 / 23.6. The app itself does not depend on it.
 - Checked a fresh `git clone` → `npm install` → `npm run dev` → `npm test` in a temp folder: seed created, pages served, 9/9 tests pass. npm prints an advisory "allow-scripts" warning for `fsevents` (an optional macOS dependency of Vitest); I left it alone.
 - "Time spent" and "AI usage notes" in the README are placeholders for you.
+
+## Step 5: seat hold + mock checkout
+- Decision: two new statuses, `held` (seat taken, checkout pending, has `hold_expires_at`) and `expired`. Seats taken = `held + confirmed`. Direct signup with room left now returns `held`, not `confirmed`, as the feature brief asks; the result screen headline is "Seat held: confirm it to keep it".
+- Decision: hold duration comes from `SEATS_HOLD_SECONDS` (default 300). Tests do not need it: they pass `now` to move time forward.
+- Decision: expiry is lazy. `releaseExpiredHolds` runs inside every write transaction (signup, checkout, cancel). Read paths call `refreshHolds`, which only opens a `BEGIN IMMEDIATE` transaction when an expired hold actually exists, so normal reads stay read-only.
+- Decision: a promoted person's hold starts at the moment the promotion is applied (`now`), not at the previous hold's exact expiry time, so they always get the full window.
+- Decision: expiry is applied *before* signup inside the same transaction, so a seat freed by an expired hold goes to the waitlist, not to the newcomer. Added a test for this.
+- Decision: no promotion or checkout after the event has started.
+- Schema change: added `PRAGMA user_version = 2` to `schema.sql`; `init-db.mjs` recreates an older local demo DB automatically. This avoids a confusing crash when someone pulls the change over an old `data/seats.db`.
+- Gotcha I hit: the checkout form is a client component and must not import `lib/booking.ts` (it imports `node:crypto`), so the server page passes the payment methods to it as props.
+- Re-ran the "break it on purpose" check on the new code: without a transaction the concurrency test fails (8 seats given for 3); with deferred `BEGIN` it fails with `database is locked`.
+- Checked by hand in Chrome with `SEATS_HOLD_SECONDS=20`: A's hold counted down and expired; B (waitlisted, in another tab) was promoted automatically with a fresh countdown; B picked "Card" → confirmed; A's page showed "Your seat hold expired"; organizer pages showed taken / confirmed / held / waiting and the payment method. No console errors.
+- Not covered by the browser check: the organizer "Held" badge while a hold is live (covered by code review only).

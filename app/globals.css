@@ -122,3 +122,16 @@ tr.past td { color: var(--muted); }
   .event-card { flex-direction: column; align-items: flex-start; }
   .event-card-side { align-items: flex-start; text-align: left; }
 }
+
+/* Seat hold + mock checkout */
+.result-hold { border-left: 6px solid var(--accent); }
+.hold-timer { font-size: 1.05rem; }
+.countdown { font-weight: 700; font-variant-numeric: tabular-nums; color: var(--accent); }
+.tag {
+  margin-left: 8px; padding: 1px 8px; border-radius: 999px; font-size: 0.75rem;
+  background: #eaf0fe; color: var(--accent);
+}
+.methods { border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin: 0; display: grid; gap: 8px; }
+.methods legend { font-weight: 500; padding: 0 4px; }
+.form label.method { display: flex; align-items: center; gap: 8px; font-weight: 400; cursor: pointer; }
+.method input { width: auto; }

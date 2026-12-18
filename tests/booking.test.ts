@@ -7,7 +7,9 @@ import { Worker } from "node:worker_threads";
 import { openDb, type DB } from "@/lib/db";
 import {
   cancel,
+  checkout,
   createEvent,
+  holdDurationMs,
   getEventOrganizer,
   getEventPublic,
   getRegistrationByToken,
@@ -43,13 +45,19 @@ function mustSignup(eventId: number, name: string, now?: number) {
   return r;
 }
 
-function countStatus(eventId: number, status: string): number {
+function countStatus(eventId: number, ...statuses: string[]): number {
   return (
     db
-      .prepare("SELECT COUNT(*) AS n FROM registrations WHERE event_id = ? AND status = ?")
-      .get(eventId, status) as { n: number }
+      .prepare(
+        `SELECT COUNT(*) AS n FROM registrations
+         WHERE event_id = ? AND status IN (${statuses.map(() => "?").join(", ")})`
+      )
+      .get(eventId, ...statuses) as { n: number }
   ).n;
 }
+
+/** Seats taken = held (checkout pending) + confirmed. */
+const taken = (eventId: number) => countStatus(eventId, "held", "confirmed");
 
 describe("concurrency", () => {
   it("concurrent signups for the last seats never exceed capacity", async () => {
@@ -91,8 +99,8 @@ describe("concurrency", () => {
 
     expect(results).toHaveLength(WORKERS * PER_WORKER);
     expect(results.filter((r) => r.startsWith("error"))).toEqual([]);
-    expect(results.filter((r) => r === "confirmed")).toHaveLength(3);
-    expect(countStatus(eventId, "confirmed")).toBe(capacity);
+    expect(results.filter((r) => r === "held")).toHaveLength(3);
+    expect(taken(eventId)).toBe(capacity);
     expect(countStatus(eventId, "waitlisted")).toBe(WORKERS * PER_WORKER - 3);
 
     // Waitlist positions are a clean 1..N sequence.
@@ -106,8 +114,8 @@ describe("concurrency", () => {
 describe("waitlist", () => {
   it("full event: next signup goes to the waitlist with the correct position", () => {
     const eventId = makeEvent(2);
-    expect(mustSignup(eventId, "Ann").status).toBe("confirmed");
-    expect(mustSignup(eventId, "Ben").status).toBe("confirmed");
+    expect(mustSignup(eventId, "Ann").status).toBe("held");
+    expect(mustSignup(eventId, "Ben").status).toBe("held");
 
     const c = mustSignup(eventId, "Cat");
     expect(c).toMatchObject({ status: "waitlisted", position: 1 });
@@ -115,7 +123,7 @@ describe("waitlist", () => {
     expect(d).toMatchObject({ status: "waitlisted", position: 2 });
 
     const view = getEventPublic(db, eventId)!;
-    expect(view.event).toMatchObject({ confirmed_count: 2, seats_left: 0, is_full: true, waitlist_count: 2 });
+    expect(view.event).toMatchObject({ taken_count: 2, seats_left: 0, is_full: true, waitlist_count: 2 });
     expect(getRegistrationByToken(db, d.token)!.position).toBe(2);
   });
 
@@ -129,20 +137,74 @@ describe("waitlist", () => {
     const dan = mustSignup(eventId, "Dan", t + 2);
 
     const r = cancel(db, ann.token);
-    expect(r).toMatchObject({ ok: true, wasStatus: "confirmed", promoted: [{ name: "Ben" }] });
+    expect(r).toMatchObject({ ok: true, wasStatus: "held", promoted: [{ name: "Ben" }] });
 
     expect(getRegistrationByToken(db, ann.token)!.registration.status).toBe("cancelled");
     const benView = getRegistrationByToken(db, ben.token)!;
-    expect(benView.registration.status).toBe("confirmed");
+    expect(benView.registration.status).toBe("held"); // promoted: seat held for checkout
     expect(benView.registration.promoted_at).not.toBeNull();
     expect(getRegistrationByToken(db, cat.token)!.position).toBe(1);
     expect(getRegistrationByToken(db, dan.token)!.position).toBe(2);
-    expect(countStatus(eventId, "confirmed")).toBe(1);
+    expect(taken(eventId)).toBe(1);
 
     // Cancelling a waitlisted person frees no seat: nobody is promoted, Dan moves up.
     expect(cancel(db, cat.token)).toMatchObject({ ok: true, wasStatus: "waitlisted", promoted: [] });
     expect(getRegistrationByToken(db, dan.token)!.position).toBe(1);
-    expect(countStatus(eventId, "confirmed")).toBe(1);
+    expect(taken(eventId)).toBe(1);
+  });
+});
+
+describe("seat hold + mock checkout", () => {
+  it("an expired hold is released to the next waitlisted person in FIFO order", () => {
+    const eventId = makeEvent(1);
+    const t = Date.now();
+    const ann = mustSignup(eventId, "Ann", t); // holds the only seat
+    const ben = mustSignup(eventId, "Ben", t + 1);
+    const cat = mustSignup(eventId, "Cat", t + 2);
+    expect(ann.status).toBe("held");
+
+    // Just before expiry nothing changes.
+    const justBefore = t + holdDurationMs() - 1;
+    expect(getRegistrationByToken(db, ann.token, justBefore)!.registration.status).toBe("held");
+
+    // After expiry, any read releases the hold lazily: Ann expires, Ben (first in line) gets the seat.
+    const after = t + holdDurationMs();
+    const view = getEventPublic(db, eventId, after)!;
+    expect(view.attendees).toEqual([{ id: ben.registrationId, name: "Ben", status: "held" }]);
+    expect(view.waitlist.map((w) => w.name)).toEqual(["Cat"]);
+    expect(getRegistrationByToken(db, ann.token, after)!.registration.status).toBe("expired");
+    const benView = getRegistrationByToken(db, ben.token, after)!;
+    expect(benView.registration.promoted_at).toBe(after);
+    expect(benView.registration.hold_expires_at).toBe(after + holdDurationMs()); // fresh hold
+    expect(getRegistrationByToken(db, cat.token, after)!.position).toBe(1);
+    expect(taken(eventId)).toBe(1);
+
+    // Ann can no longer check out; Ben can, with any mock method.
+    expect(checkout(db, ann.token, "card", after)).toMatchObject({ ok: false, error: "hold_expired" });
+    expect(checkout(db, ben.token, "bank_transfer", after + 1)).toEqual({ ok: true, method: "bank_transfer" });
+    const paid = getRegistrationByToken(db, ben.token, after + 2)!.registration;
+    expect(paid).toMatchObject({ status: "confirmed", payment_method: "bank_transfer", hold_expires_at: null });
+
+    // A confirmed seat never expires.
+    expect(getRegistrationByToken(db, ben.token, after + 10 * holdDurationMs())!.registration.status).toBe("confirmed");
+  });
+
+  it("expiry is applied before a new signup, so the freed seat goes to the waitlist, not the newcomer", () => {
+    const eventId = makeEvent(1);
+    const t = Date.now();
+    mustSignup(eventId, "Ann", t);
+    const ben = mustSignup(eventId, "Ben", t + 1);
+    const newcomer = signup(db, eventId, { name: "Zed", email: "zed@example.com" }, t + holdDurationMs() + 5);
+    expect(newcomer).toMatchObject({ ok: true, status: "waitlisted", position: 1 });
+    expect(getRegistrationByToken(db, ben.token, t + holdDurationMs() + 6)!.registration.status).toBe("held");
+  });
+
+  it("rejects an unknown payment method", () => {
+    const eventId = makeEvent(1);
+    const ann = mustSignup(eventId, "Ann");
+    expect(checkout(db, ann.token, "bitcoin")).toMatchObject({ ok: false, error: "invalid_input" });
+    expect(checkout(db, ann.token, "venue")).toMatchObject({ ok: true });
+    expect(checkout(db, ann.token, "venue")).toMatchObject({ ok: false, error: "not_held" });
   });
 });
 
@@ -153,7 +215,7 @@ describe("duplicates", () => {
 
     const dup = signup(db, eventId, { name: "Ann again", email: "  ANN@Example.COM " });
     expect(dup).toMatchObject({ ok: false, error: "duplicate" });
-    expect(countStatus(eventId, "confirmed")).toBe(1);
+    expect(countStatus(eventId, "held", "confirmed", "waitlisted")).toBe(1);
   });
 
   it("allows signing up again after cancelling", () => {
@@ -172,8 +234,9 @@ describe("authorization", () => {
 
     expect(cancel(db, "not-a-real-token")).toMatchObject({ ok: false, error: "invalid_token" });
     expect(cancel(db, "")).toMatchObject({ ok: false, error: "invalid_token" });
-    expect(getRegistrationByToken(db, ann.token)!.registration.status).toBe("confirmed");
+    expect(getRegistrationByToken(db, ann.token)!.registration.status).toBe("held");
     expect(countStatus(eventId, "waitlisted")).toBe(1);
+    expect(checkout(db, "not-a-real-token", "card")).toMatchObject({ ok: false, error: "invalid_token" });
 
     // The raw token is never stored, only its hash.
     const stored = db.prepare("SELECT token_hash FROM registrations").all() as { token_hash: string }[];

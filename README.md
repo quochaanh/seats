@@ -2,6 +2,8 @@
 
 Organizers create events with limited capacity. Attendees sign up with name + email. When an event is full, new signups join a waitlist. When someone cancels, the first person on the waitlist is promoted automatically.
 
+Extra feature: **seat hold + mock checkout**. A seat given to someone is *held* for a few minutes until they pick a (mock) payment method. If the hold runs out, the seat passes to the next person on the waitlist. See [Extra feature](#extra-feature-seat-hold--mock-checkout).
+
 Stack: Next.js (App Router) + TypeScript, SQLite via better-sqlite3, Vitest. Plain CSS. Runs locally only.
 
 Part 1 answers: see [ANSWERS.md](ANSWERS.md).
@@ -23,6 +25,9 @@ npm run dev        # http://localhost:3000
 | `npm run reset` | Delete the DB and recreate schema + seed data |
 | `npm test` | Run the Vitest suite against `lib/booking.ts` (fresh temp DB per test) |
 | `npm run typecheck` | `tsc --noEmit` |
+| `SEATS_HOLD_SECONDS=30 npm run dev` | Same as `dev`, with a 30-second seat hold instead of 5 minutes (to watch a hold expire) |
+
+If the schema changed since your local DB was created, `predev` notices (via SQLite `user_version`) and recreates the demo DB.
 
 Seed data (dates are relative to when you seed):
 
@@ -32,25 +37,28 @@ Seed data (dates are relative to when you seed):
 
 ### Quick demo path
 
-1. Open **Product design critique** and sign up: you get "You're confirmed" and your private link.
+Start with `SEATS_HOLD_SECONDS=30 npm run dev` to see expiry quickly.
+
+1. Open **Product design critique** and sign up: "Seat held: confirm it to keep it", with a countdown and your private link.
 2. Sign up again with the same email in different case: you get a clear duplicate error.
-3. Sign up with a new email: "Event is full: you're #1 on the waitlist".
-4. In another tab, open the first person's private link and cancel. The waitlisted person's page switches to "You're confirmed" within about 5 seconds.
-5. Open **/organizer** to see counts, emails and signup times, and to create an event.
+3. In another tab, sign up with a new email: "Event is full: you're #1 on the waitlist".
+4. Wait for the first hold to run out. The first page shows "Your seat hold expired"; the waitlisted page switches by itself to "A seat opened up: it's held for you".
+5. Pick a payment method and click "Confirm my seat": "You're confirmed". (Cancelling a held or confirmed seat also passes it to the waitlist.)
+6. Open **/organizer** to see confirmed / held / waiting counts, emails, signup times and chosen payment methods, and to create an event.
 
 ## Pages
 
 | Route | Who | Shows |
 | --- | --- | --- |
 | `/` | Public | Upcoming events with "Full" / "N seats left" and number waiting |
-| `/events/[id]` | Public | Title, date/time, "X / Y seats taken", seats left, Full badge, number waiting, attendee names, waitlist in order, signup form |
-| `/r/[token]` | Token holder | Signup result and personal status (confirmed / waitlisted #N / cancelled), private link, Cancel. Polls every 5 s |
-| `/organizer` | Organizer (no login) | All events with confirmed / capacity and waiting; create event |
-| `/organizer/events/[id]` | Organizer (no login) | Confirmed list and waitlist with emails and signup times; who was promoted and when |
+| `/events/[id]` | Public | Title, date/time, "X / Y seats taken", seats left, Full badge, number waiting, attendee names (with a "seat held" tag while checkout is pending), waitlist in order, signup form |
+| `/r/[token]` | Token holder | Signup result and personal status (held with countdown / confirmed / waitlisted #N / expired / cancelled), mock checkout, private link, Cancel. Polls every 5 s |
+| `/organizer` | Organizer (no login) | All events with taken / capacity, confirmed, held and waiting; create event |
+| `/organizer/events/[id]` | Organizer (no login) | Seat holders with emails, signup times, status (held until… / confirmed) and payment method; waitlist with emails; who was promoted and when |
 
 ## Where the logic lives
 
-- `lib/booking.ts`: **all** booking rules (validation, signup, waitlist position, cancel + promotion, read models). No UI code. Every function takes the DB handle first and an optional `now`, so tests can pass a temp DB and control time.
+- `lib/booking.ts`: **all** booking rules (validation, signup, seat holds and their expiry, mock checkout, waitlist position, cancel + promotion, read models). No UI code. Every function takes the DB handle first and an optional `now`, so tests can pass a temp DB and control time.
 - `lib/db.ts`: opens SQLite (WAL, foreign keys, `busy_timeout`) and applies `db/schema.sql`.
 - `db/schema.sql`: tables, a partial unique index for "one active signup per email per event", and an index for FIFO reads.
 - `app/actions.ts`: thin server actions. They read the form, call `lib/booking.ts`, and redirect or return the error.
@@ -69,7 +77,7 @@ Seed data (dates are relative to when you seed):
 
 ## Key decisions and trade-offs
 
-- **Capacity under concurrency: `BEGIN IMMEDIATE` + `busy_timeout`.** Signup and cancel+promotion each run in one transaction that takes SQLite's write lock *before* reading the seat count. A second writer waits instead of reading a stale count, so "count seats" and "insert confirmed" can never interleave. I checked this by breaking it on purpose: with no transaction, the concurrency test confirmed 8 people for 3 seats; with a plain deferred `BEGIN` it failed with `database is locked`. Trade-off: all writes are serialized. That is fine for one SQLite file, but this would need row locks or a conditional update in Postgres at scale.
+- **Capacity under concurrency: `BEGIN IMMEDIATE` + `busy_timeout`.** Signup and cancel+promotion each run in one transaction that takes SQLite's write lock *before* reading the seat count. A second writer waits instead of reading a stale count, so "count seats" and "take a seat" can never interleave. I checked this by breaking it on purpose: with no transaction, the concurrency test gave a seat to 8 people for 3 free seats; with a plain deferred `BEGIN` it failed with `database is locked`. Trade-off: all writes are serialized. That is fine for one SQLite file, but this would need row locks or a conditional update in Postgres at scale.
 - **Cancel + promote are atomic.** The cancelled row and the promoted row change in the same transaction. If anything throws, neither happens. Cancelling a *waitlisted* person frees no seat, so nobody is promoted.
 - **Waitlist position is computed, not stored.** No renumbering on cancel, so positions cannot drift out of sync. Cost: a `COUNT(*)` per lookup, which is cheap with the `(event_id, status, created_at, id)` index.
 - **Duplicates are checked twice.** `lib/booking.ts` checks first, to return a friendly message. A partial unique index `(event_id, email_norm) WHERE status <> 'cancelled'` is the backstop in the database.
@@ -77,6 +85,7 @@ Seed data (dates are relative to when you seed):
 - **Result screen = status page.** After signup the server redirects to `/r/<token>?new=1`, which shows one outcome headline and a highlighted "Keep this link" box. One page to build and test, and the user lands on the URL they must keep.
 - **Public vs organizer data are separate functions.** `getEventPublic` never selects email, so the public page cannot leak it by accident. A test checks this. `getEventOrganizer` includes emails.
 - **Polling, not websockets.** `router.refresh()` every 5 s while the tab is visible, on the status page and the event pages. Simple, and good enough at this scale.
+- **Seat hold expiry is lazy** and lives in the same module and transactions as everything else (details in [Extra feature](#extra-feature-seat-hold--mock-checkout)).
 - **Results, not exceptions.** Booking functions return `{ ok: true, ... }` or `{ ok: false, error, message, fieldErrors }`, so each UI screen maps cleanly to exactly one outcome.
 - **No extra dependencies.** Plain CSS, no ORM, no validation library, no TS runner (the seed script is plain `.mjs`).
 
@@ -91,7 +100,25 @@ Seed data (dates are relative to when you seed):
 | Cancel promotes the first waitlisted person in FIFO order; positions update | Checks the promotion rule, the `id` tie-break for equal timestamps, that positions shift without being stored, and that cancelling a waitlisted person promotes nobody. |
 | Duplicate email is rejected | Uniqueness must survive case and whitespace differences (`" ANN@Example.COM "`), and must not create a second row. |
 | Cancel with a wrong token fails | Authorization: a guessed or empty token changes nothing. Also checks that the raw token is not stored and that a double cancel is rejected. |
+| Extra feature: an expired hold is released to the next waitlisted person in FIFO order | Checks the lazy expiry: nothing changes 1 ms before expiry; at expiry a plain *read* releases the hold, the first waitlisted person (not the second) gets a fresh hold, positions shift, the expired person can no longer check out, and the promoted person can. |
+| Extra feature: expiry runs before a new signup; unknown payment method rejected | A seat freed by an expired hold must go to the waitlist, not to a newcomer who happens to sign up first. Checkout accepts only the known mock methods, and only once. |
 | Extra: validation, past event, re-signup after cancel, no emails in public view | Cheap tests for the server-side rules and the privacy rule. |
+
+## Extra feature: seat hold + mock checkout
+
+**What it does.** When a seat is given to someone (direct signup with room left, or promotion from the waitlist), it becomes `held` with an expiry (5 minutes by default, `SEATS_HOLD_SECONDS` to change it). On their status page they pick a mock payment method (pay at the venue, bank transfer, card). Any choice succeeds at once and the seat becomes `confirmed`. No real payment happens and no card or bank data is collected or stored; only the chosen method's name is saved. If the hold expires, the seat passes to the next person on the waitlist, who gets a fresh hold.
+
+**Why this feature.** Without it, a seat given by automatic promotion can go to someone who no longer wants it or never checks their page. The seat then sits unused while others wait. A hold with a deadline makes promotion fair and self-correcting: seats keep moving down the waitlist until someone actually commits. It also exercises the same correctness core as the brief (one transactional module, FIFO, no overselling) and adds time-based state, which is a realistic next step for a ticketing flow (reserve → pay).
+
+**How expiry works (no background worker).** Every read or write of an event first runs `releaseExpiredHolds` inside a `BEGIN IMMEDIATE` transaction: held rows past their expiry become `expired`, and free seats are filled from the waitlist in FIFO order. Read paths check cheaply first and only take the write lock when something actually expired. Because the status page polls every 5 s and the countdown refreshes the page when it reaches zero, expiry shows up within seconds while anyone is looking.
+
+**Trade-offs and decisions.**
+- *Lazy expiry* needs no extra process and is easy to test (pass `now`). The cost is that if nobody opens the event, an expired seat is only released on the next read or write. That is fine here, because nothing else can use that seat in the meantime. Emails or notifications would need a scheduled job.
+- *A promoted person's hold starts when the promotion is applied*, not when the previous hold technically ran out, so they always get the full window.
+- *Expiry runs before signup*, so a freed seat goes to the waitlist first, never to a newcomer who jumps the queue.
+- *Seats are counted as `held + confirmed`*: the capacity invariant and the concurrency test cover both.
+- *Holds are not applied after an event starts* (no promotion into a started event, no checkout).
+- Seeded attendees are already `confirmed` with a payment method, so the demo starts in a realistic state.
 
 ## Not done / next steps
 
@@ -99,7 +126,8 @@ Seed data (dates are relative to when you seed):
 - **Email confirmation and link recovery:** verify the address and email the private link, so a lost link can be recovered.
 - **Rate limiting / bot protection** on signup.
 - Edit or delete events, change capacity (raising capacity should promote from the waitlist in the same transaction), close signups manually.
-- Notify people when they are promoted (email), instead of relying on them checking the page.
+- Notify people when they are promoted (email), instead of relying on them checking the page. With holds this matters more: a notified person can confirm before the hold runs out. That would also need a small scheduled job, so expiry does not wait for the next page view.
+- Real payment (e.g. a payment provider's checkout with webhooks), refunds on cancel, and showing the price.
 - Timezone per event, shown in the viewer's timezone.
 - Pagination for very large lists; end-to-end browser tests (Playwright).
 - For multi-instance deployment: move to Postgres and use row locks or a conditional insert instead of SQLite's single-writer lock.

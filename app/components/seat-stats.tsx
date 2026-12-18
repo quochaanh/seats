@@ -10,16 +10,19 @@ export function SeatBadge({ event }: { event: EventSummary }) {
 }
 
 export function SeatStats({ event }: { event: EventSummary }) {
-  const pct = Math.min(100, Math.round((event.confirmed_count / event.capacity) * 100));
+  const pct = Math.min(100, Math.round((event.taken_count / event.capacity) * 100));
   return (
     <div className="stats">
       <div className="stats-row">
         <strong>
-          {event.confirmed_count} / {event.capacity} seats taken
+          {event.taken_count} / {event.capacity} seats taken
         </strong>
         <SeatBadge event={event} />
-        {event.waitlist_count > 0 && (
-          <span className="badge badge-wait">{event.waitlist_count} waiting</span>
+        {event.waitlist_count > 0 && <span className="badge badge-wait">{event.waitlist_count} waiting</span>}
+        {event.held_count > 0 && (
+          <span className="muted small">
+            ({event.held_count} held, checkout pending)
+          </span>
         )}
       </div>
       <div className="meter" aria-hidden="true">

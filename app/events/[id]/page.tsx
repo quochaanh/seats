@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
-import { getEventPublic } from "@/lib/booking";
+import { getEventPublic, holdDurationMs } from "@/lib/booking";
 import { getDb } from "@/lib/db";
 import { formatDateTime, parseId } from "@/lib/format";
 import { AutoRefresh } from "@/app/components/auto-refresh";
@@ -12,7 +12,7 @@ export default async function EventPage({ params }: { params: Promise<{ id: stri
   const id = parseId((await params).id);
   const data = id ? getEventPublic(getDb(), id) : null;
   if (!data) notFound();
-  const { event, confirmed, waitlist } = data;
+  const { event, attendees, waitlist } = data;
   const isPast = event.starts_at <= Date.now();
 
   return (
@@ -28,10 +28,16 @@ export default async function EventPage({ params }: { params: Promise<{ id: stri
         ) : (
           <>
             <h2>{event.is_full ? "Join the waitlist" : "Sign up"}</h2>
+            {!event.is_full && (
+              <p className="muted">
+                Your seat is held for {Math.round(holdDurationMs() / 60000) || "<1"} min while you choose how
+                to pay (demo checkout, nothing is charged).
+              </p>
+            )}
             {event.is_full && (
               <p className="muted">
-                This event is full. Join the waitlist and you will be moved in automatically, in order,
-                when someone cancels.
+                This event is full. Join the waitlist: when a seat frees up, it is offered to the next
+                person in line automatically.
               </p>
             )}
             <SignupForm eventId={event.id} isFull={event.is_full} />
@@ -41,13 +47,16 @@ export default async function EventPage({ params }: { params: Promise<{ id: stri
 
       <div className="columns">
         <section className="card">
-          <h2>Attending ({confirmed.length})</h2>
-          {confirmed.length === 0 ? (
+          <h2>Attending ({attendees.length})</h2>
+          {attendees.length === 0 ? (
             <p className="muted">Nobody yet. Be the first.</p>
           ) : (
             <ul className="people">
-              {confirmed.map((p) => (
-                <li key={p.id}>{p.name}</li>
+              {attendees.map((p) => (
+                <li key={p.id}>
+                  {p.name}
+                  {p.status === "held" && <span className="tag">seat held</span>}
+                </li>
               ))}
             </ul>
           )}

@@ -1,42 +1,29 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
-import { getEventOrganizer, type OrganizerAttendee } from "@/lib/booking";
+import { getEventOrganizer, PAYMENT_METHODS, type OrganizerAttendee } from "@/lib/booking";
 import { getDb } from "@/lib/db";
 import { formatDateTime, parseId } from "@/lib/format";
 import { AutoRefresh } from "@/app/components/auto-refresh";
 import { SeatStats } from "@/app/components/seat-stats";
 
-function PeopleTable({ rows, withPosition }: { rows: (OrganizerAttendee & { position?: number })[]; withPosition?: boolean }) {
+function StatusCell({ r }: { r: OrganizerAttendee }) {
+  if (r.status === "confirmed") {
+    return (
+      <>
+        <span className="badge badge-open">Confirmed</span>
+        <div className="muted small">
+          {r.payment_method ? PAYMENT_METHODS[r.payment_method] : ""}
+          {r.confirmed_at ? ` · ${formatDateTime(r.confirmed_at)}` : ""}
+        </div>
+      </>
+    );
+  }
   return (
-    <div className="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            {withPosition && <th className="num">#</th>}
-            <th>Name</th>
-            <th>Email</th>
-            <th>Signed up</th>
-            {!withPosition && <th>Note</th>}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr key={r.id}>
-              {withPosition && <td className="num">{r.position}</td>}
-              <td>{r.name}</td>
-              <td>{r.email}</td>
-              <td>{formatDateTime(r.created_at)}</td>
-              {!withPosition && (
-                <td className="muted small">
-                  {r.promoted_at ? `Promoted from waitlist ${formatDateTime(r.promoted_at)}` : ""}
-                </td>
-              )}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+    <>
+      <span className="badge badge-wait">Held</span>
+      {r.hold_expires_at && <div className="muted small">until {formatDateTime(r.hold_expires_at)}</div>}
+    </>
   );
 }
 
@@ -51,7 +38,7 @@ export default async function OrganizerEventPage({
   const id = parseId((await params).id);
   const data = id ? getEventOrganizer(getDb(), id) : null;
   if (!data) notFound();
-  const { event, confirmed, waitlist } = data;
+  const { event, attendees, waitlist } = data;
   const created = (await searchParams).created === "1";
 
   return (
@@ -66,17 +53,74 @@ export default async function OrganizerEventPage({
         {formatDateTime(event.starts_at)} · <Link href={`/events/${event.id}`}>Public page</Link>
       </p>
       <SeatStats event={event} />
+      <p className="muted small">
+        {event.confirmed_count} confirmed · {event.held_count} held · {event.waitlist_count} waiting
+      </p>
 
       <section className="card">
-        <h2>Confirmed ({confirmed.length})</h2>
-        {confirmed.length === 0 ? <p className="muted">No one yet.</p> : <PeopleTable rows={confirmed} />}
+        <h2>Seats ({attendees.length})</h2>
+        {attendees.length === 0 ? (
+          <p className="muted">No one yet.</p>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Email</th>
+                  <th>Signed up</th>
+                  <th>Status / payment</th>
+                </tr>
+              </thead>
+              <tbody>
+                {attendees.map((r) => (
+                  <tr key={r.id}>
+                    <td>
+                      {r.name}
+                      {r.promoted_at && (
+                        <div className="muted small">promoted {formatDateTime(r.promoted_at)}</div>
+                      )}
+                    </td>
+                    <td>{r.email}</td>
+                    <td>{formatDateTime(r.created_at)}</td>
+                    <td>
+                      <StatusCell r={r} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
+
       <section className="card">
         <h2>Waitlist ({waitlist.length})</h2>
         {waitlist.length === 0 ? (
           <p className="muted">No one is waiting.</p>
         ) : (
-          <PeopleTable rows={waitlist} withPosition />
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th className="num">#</th>
+                  <th>Name</th>
+                  <th>Email</th>
+                  <th>Signed up</th>
+                </tr>
+              </thead>
+              <tbody>
+                {waitlist.map((r) => (
+                  <tr key={r.id}>
+                    <td className="num">{r.position}</td>
+                    <td>{r.name}</td>
+                    <td>{r.email}</td>
+                    <td>{formatDateTime(r.created_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </section>
     </>

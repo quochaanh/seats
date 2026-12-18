@@ -1,12 +1,24 @@
-// All booking rules live here: validation, signup, waitlist, cancel + promotion.
-// No UI code. Every function takes the DB handle as its first argument so tests
-// can pass a fresh temp database, and an optional `now` (ms) so time is testable.
+// All booking rules live here: validation, signup, seat holds, mock checkout,
+// waitlist, cancel + promotion. No UI code. Every function takes the DB handle as
+// its first argument so tests can pass a fresh temp database, and an optional
+// `now` (ms) so time is testable.
 //
-// Concurrency model: SQLite allows one writer at a time. Each write operation
-// runs inside `db.transaction(fn).immediate()`, i.e. BEGIN IMMEDIATE, which takes
-// the write lock *before* reading the seat count. A second writer waits (busy_timeout)
-// until the first commits, then reads the updated count. So "check seats left"
-// and "insert confirmed row" can never interleave across connections.
+// Seat lifecycle:
+//   signup with room  -> held (expires after HOLD) -> confirmed (mock checkout)
+//   signup when full  -> waitlisted -> held (promoted, FIFO) -> confirmed
+//   held past expiry  -> expired, and the seat goes to the next waitlisted person
+//   any active state  -> cancelled (a freed seat goes to the next waitlisted person)
+// A seat is "taken" by rows in status 'held' or 'confirmed'.
+//
+// Concurrency model: SQLite allows one writer at a time. Every write runs inside
+// `db.transaction(fn).immediate()`, i.e. BEGIN IMMEDIATE, which takes the write lock
+// *before* reading the seat count. A second writer waits (busy_timeout) until the
+// first commits, then reads the updated count. So "check seats left" and "take a
+// seat" can never interleave across connections.
+//
+// Hold expiry is applied lazily, with no background worker: every read or write of
+// an event first releases its expired holds and promotes from the waitlist, in a
+// write transaction. Reads that find nothing expired stay read-only.
 //
 // Note: only erasable TypeScript syntax is used (no enums/namespaces), and the
 // only import from ./db is type-only, so the concurrency test can load this file
@@ -17,7 +29,18 @@ import type { DB } from "./db";
 
 // ---------- Types ----------
 
-export type RegistrationStatus = "confirmed" | "waitlisted" | "cancelled";
+export type RegistrationStatus = "held" | "confirmed" | "waitlisted" | "cancelled" | "expired";
+
+export const PAYMENT_METHODS = {
+  venue: "Pay at the venue",
+  bank_transfer: "Bank transfer",
+  card: "Card",
+} as const;
+export type PaymentMethod = keyof typeof PAYMENT_METHODS;
+
+export function isPaymentMethod(v: unknown): v is PaymentMethod {
+  return typeof v === "string" && Object.prototype.hasOwnProperty.call(PAYMENT_METHODS, v);
+}
 
 export type ErrorCode =
   | "invalid_input"
@@ -25,7 +48,9 @@ export type ErrorCode =
   | "event_past"
   | "duplicate"
   | "invalid_token"
-  | "already_cancelled";
+  | "already_cancelled"
+  | "hold_expired"
+  | "not_held";
 
 export type Failure = {
   ok: false;
@@ -43,21 +68,27 @@ export type EventRow = {
 };
 
 export type EventSummary = EventRow & {
-  confirmed_count: number;
+  confirmed_count: number; // checkout done
+  held_count: number; // seat held, checkout pending
+  taken_count: number; // confirmed + held: seats that are not available
   waitlist_count: number;
   seats_left: number;
   is_full: boolean;
 };
 
-export type PublicAttendee = { id: number; name: string };
-export type PublicWaitlistEntry = PublicAttendee & { position: number };
+export type PublicAttendee = { id: number; name: string; status: "held" | "confirmed" };
+export type PublicWaitlistEntry = { id: number; name: string; position: number };
 
 export type OrganizerAttendee = {
   id: number;
   name: string;
   email: string;
+  status: RegistrationStatus;
   created_at: number;
   promoted_at: number | null;
+  hold_expires_at: number | null;
+  payment_method: PaymentMethod | null;
+  confirmed_at: number | null;
 };
 export type OrganizerWaitlistEntry = OrganizerAttendee & { position: number };
 
@@ -71,10 +102,22 @@ type RegistrationRow = {
   token_hash: string;
   created_at: number;
   promoted_at: number | null;
+  hold_expires_at: number | null;
+  payment_method: PaymentMethod | null;
+  confirmed_at: number | null;
+  expired_at: number | null;
   cancelled_at: number | null;
 };
 
-// ---------- Limits & validation helpers ----------
+// ---------- Config, limits & validation helpers ----------
+
+export const DEFAULT_HOLD_SECONDS = 300;
+
+/** How long a seat is held for checkout. Override with SEATS_HOLD_SECONDS (e.g. 30 for a demo). */
+export function holdDurationMs(): number {
+  const raw = Number(process.env.SEATS_HOLD_SECONDS);
+  return (Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_HOLD_SECONDS) * 1000;
+}
 
 export const LIMITS = {
   titleMax: 200,
@@ -124,16 +167,22 @@ function parseCapacity(v: unknown): number | null {
   return null;
 }
 
-// ---------- Internal queries (must be called inside a transaction for writes) ----------
+// ---------- Internal queries (writes must run inside a transaction) ----------
 
 function getEventRow(db: DB, eventId: number): EventRow | undefined {
   return db.prepare("SELECT * FROM events WHERE id = ?").get(eventId) as EventRow | undefined;
 }
 
-function countByStatus(db: DB, eventId: number, status: RegistrationStatus): number {
+function getRegByHash(db: DB, tokenHash: string): RegistrationRow | undefined {
+  return db.prepare("SELECT * FROM registrations WHERE token_hash = ?").get(tokenHash) as
+    | RegistrationRow
+    | undefined;
+}
+
+function seatsTaken(db: DB, eventId: number): number {
   const row = db
-    .prepare("SELECT COUNT(*) AS n FROM registrations WHERE event_id = ? AND status = ?")
-    .get(eventId, status) as { n: number };
+    .prepare("SELECT COUNT(*) AS n FROM registrations WHERE event_id = ? AND status IN ('held', 'confirmed')")
+    .get(eventId) as { n: number };
   return row.n;
 }
 
@@ -150,29 +199,75 @@ function waitlistPosition(db: DB, reg: Pick<RegistrationRow, "event_id" | "creat
 }
 
 /**
- * Move people from the waitlist to confirmed, oldest first, while seats are free.
- * Normally promotes at most one person (after one cancellation). Written as a loop
- * so it stays correct for any future path that frees several seats at once.
+ * Give free seats to the waitlist, oldest first. Each promoted person gets a fresh
+ * hold. Normally promotes at most one person; written as a loop so it stays correct
+ * when several seats free up at once (e.g. several holds expired together).
  */
-function fillFreeSeats(db: DB, event: EventRow, now: number): PublicAttendee[] {
-  const promoted: PublicAttendee[] = [];
-  let free = event.capacity - countByStatus(db, event.id, "confirmed");
+function fillFreeSeats(db: DB, event: EventRow, now: number): { id: number; name: string }[] {
+  const promoted: { id: number; name: string }[] = [];
+  if (event.starts_at <= now) return promoted; // no point promoting into a started event
+  let free = event.capacity - seatsTaken(db, event.id);
   const next = db.prepare(
     `SELECT id, name FROM registrations
      WHERE event_id = ? AND status = 'waitlisted'
      ORDER BY created_at, id LIMIT 1`
   );
   const promote = db.prepare(
-    "UPDATE registrations SET status = 'confirmed', promoted_at = ? WHERE id = ? AND status = 'waitlisted'"
+    `UPDATE registrations SET status = 'held', promoted_at = ?, hold_expires_at = ?
+     WHERE id = ? AND status = 'waitlisted'`
   );
   while (free > 0) {
-    const first = next.get(event.id) as PublicAttendee | undefined;
+    const first = next.get(event.id) as { id: number; name: string } | undefined;
     if (!first) break;
-    promote.run(now, first.id);
+    promote.run(now, now + holdDurationMs(), first.id);
     promoted.push(first);
     free--;
   }
   return promoted;
+}
+
+/**
+ * Expire holds whose time is up and pass the seats on to the waitlist (FIFO).
+ * Must run inside a write transaction. `eventId` limits the work to one event.
+ */
+function releaseExpiredHolds(db: DB, now: number, eventId?: number): void {
+  const events = (
+    eventId === undefined
+      ? db
+          .prepare("SELECT DISTINCT event_id FROM registrations WHERE status = 'held' AND hold_expires_at <= ?")
+          .all(now)
+      : db
+          .prepare(
+            `SELECT DISTINCT event_id FROM registrations
+             WHERE status = 'held' AND hold_expires_at <= ? AND event_id = ?`
+          )
+          .all(now, eventId)
+  ) as { event_id: number }[];
+
+  const expire = db.prepare(
+    `UPDATE registrations SET status = 'expired', expired_at = ?
+     WHERE event_id = ? AND status = 'held' AND hold_expires_at <= ?`
+  );
+  for (const { event_id } of events) {
+    expire.run(now, event_id, now);
+    fillFreeSeats(db, getEventRow(db, event_id)!, now);
+  }
+}
+
+/**
+ * For read paths: if any hold has expired, release it in a short BEGIN IMMEDIATE
+ * transaction. If nothing has expired (the usual case), no write lock is taken.
+ */
+function refreshHolds(db: DB, now: number, eventId?: number): void {
+  const due =
+    eventId === undefined
+      ? db.prepare("SELECT 1 FROM registrations WHERE status = 'held' AND hold_expires_at <= ? LIMIT 1").get(now)
+      : db
+          .prepare(
+            "SELECT 1 FROM registrations WHERE event_id = ? AND status = 'held' AND hold_expires_at <= ? LIMIT 1"
+          )
+          .get(eventId, now);
+  if (due) db.transaction(() => releaseExpiredHolds(db, now, eventId)).immediate();
 }
 
 // ---------- Events ----------
@@ -211,46 +306,48 @@ export function createEvent(
 const SUMMARY_SELECT = `
   SELECT e.*,
     (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.status = 'confirmed') AS confirmed_count,
+    (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.status = 'held') AS held_count,
     (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.status = 'waitlisted') AS waitlist_count
   FROM events e`;
 
-function toSummary(row: EventRow & { confirmed_count: number; waitlist_count: number }): EventSummary {
-  const seats_left = Math.max(0, row.capacity - row.confirmed_count);
-  return { ...row, seats_left, is_full: seats_left === 0 };
+type SummaryRow = EventRow & { confirmed_count: number; held_count: number; waitlist_count: number };
+
+function toSummary(row: SummaryRow): EventSummary {
+  const taken_count = row.confirmed_count + row.held_count;
+  const seats_left = Math.max(0, row.capacity - taken_count);
+  return { ...row, taken_count, seats_left, is_full: seats_left === 0 };
 }
 
 /** Events with counts, soonest first. `upcomingOnly` hides events that already started. */
-export function listEvents(
-  db: DB,
-  opts: { upcomingOnly?: boolean; now?: number } = {}
-): EventSummary[] {
+export function listEvents(db: DB, opts: { upcomingOnly?: boolean; now?: number } = {}): EventSummary[] {
   const now = opts.now ?? Date.now();
+  refreshHolds(db, now);
   const rows = opts.upcomingOnly
     ? db.prepare(`${SUMMARY_SELECT} WHERE e.starts_at > ? ORDER BY e.starts_at, e.id`).all(now)
     : db.prepare(`${SUMMARY_SELECT} ORDER BY e.starts_at, e.id`).all();
-  return (rows as Array<EventRow & { confirmed_count: number; waitlist_count: number }>).map(toSummary);
+  return (rows as SummaryRow[]).map(toSummary);
 }
 
 function getSummary(db: DB, eventId: number): EventSummary | null {
-  const row = db.prepare(`${SUMMARY_SELECT} WHERE e.id = ?`).get(eventId) as
-    | (EventRow & { confirmed_count: number; waitlist_count: number })
-    | undefined;
+  const row = db.prepare(`${SUMMARY_SELECT} WHERE e.id = ?`).get(eventId) as SummaryRow | undefined;
   return row ? toSummary(row) : null;
 }
 
 /** Public event page data: names only, never emails. */
 export function getEventPublic(
   db: DB,
-  eventId: number
-): { event: EventSummary; confirmed: PublicAttendee[]; waitlist: PublicWaitlistEntry[] } | null {
+  eventId: number,
+  now: number = Date.now()
+): { event: EventSummary; attendees: PublicAttendee[]; waitlist: PublicWaitlistEntry[] } | null {
+  refreshHolds(db, now, eventId);
   // One read transaction so counts and lists come from the same snapshot.
   return db.transaction(() => {
     const event = getSummary(db, eventId);
     if (!event) return null;
-    const confirmed = db
+    const attendees = db
       .prepare(
-        `SELECT id, name FROM registrations
-         WHERE event_id = ? AND status = 'confirmed' ORDER BY created_at, id`
+        `SELECT id, name, status FROM registrations
+         WHERE event_id = ? AND status IN ('held', 'confirmed') ORDER BY created_at, id`
       )
       .all(eventId) as PublicAttendee[];
     const waitlist = (
@@ -259,25 +356,27 @@ export function getEventPublic(
           `SELECT id, name FROM registrations
            WHERE event_id = ? AND status = 'waitlisted' ORDER BY created_at, id`
         )
-        .all(eventId) as PublicAttendee[]
+        .all(eventId) as { id: number; name: string }[]
     ).map((r, i) => ({ ...r, position: i + 1 }));
-    return { event, confirmed, waitlist };
+    return { event, attendees, waitlist };
   })();
 }
 
-/** Organizer view: includes emails and signup times. No auth in this demo (documented gap). */
+/** Organizer view: includes emails, signup times, hold and payment info. No auth in this demo. */
 export function getEventOrganizer(
   db: DB,
-  eventId: number
-): { event: EventSummary; confirmed: OrganizerAttendee[]; waitlist: OrganizerWaitlistEntry[] } | null {
+  eventId: number,
+  now: number = Date.now()
+): { event: EventSummary; attendees: OrganizerAttendee[]; waitlist: OrganizerWaitlistEntry[] } | null {
+  refreshHolds(db, now, eventId);
   return db.transaction(() => {
     const event = getSummary(db, eventId);
     if (!event) return null;
-    const cols = "id, name, email, created_at, promoted_at";
-    const confirmed = db
+    const cols = "id, name, email, status, created_at, promoted_at, hold_expires_at, payment_method, confirmed_at";
+    const attendees = db
       .prepare(
         `SELECT ${cols} FROM registrations
-         WHERE event_id = ? AND status = 'confirmed' ORDER BY created_at, id`
+         WHERE event_id = ? AND status IN ('held', 'confirmed') ORDER BY created_at, id`
       )
       .all(eventId) as OrganizerAttendee[];
     const waitlist = (
@@ -288,7 +387,7 @@ export function getEventOrganizer(
         )
         .all(eventId) as OrganizerAttendee[]
     ).map((r, i) => ({ ...r, position: i + 1 }));
-    return { event, confirmed, waitlist };
+    return { event, attendees, waitlist };
   })();
 }
 
@@ -297,13 +396,14 @@ export function getEventOrganizer(
 export type SignupInput = { name: unknown; email: unknown };
 
 export type SignupSuccess =
-  | { ok: true; status: "confirmed"; registrationId: number; token: string }
+  | { ok: true; status: "held"; holdExpiresAt: number; registrationId: number; token: string }
   | { ok: true; status: "waitlisted"; position: number; registrationId: number; token: string };
 
 /**
- * Sign up for an event. Inside one BEGIN IMMEDIATE transaction:
- * check event exists & is upcoming, check duplicate email, count confirmed seats,
- * insert as confirmed (room left) or waitlisted (full).
+ * Sign up for an event. Inside one BEGIN IMMEDIATE transaction: release expired
+ * holds (so a freed seat goes to the waitlist first, not to this newcomer), check
+ * the event is upcoming, check duplicate email, count taken seats, then insert as
+ * held (room left) or waitlisted (full).
  * Returns the raw token exactly once; only its hash is stored.
  */
 export function signup(
@@ -334,9 +434,12 @@ export function signup(
     if (!event) return fail("not_found", "This event does not exist.");
     if (event.starts_at <= now) return fail("event_past", "This event has already started, so signups are closed.");
 
+    releaseExpiredHolds(db, now, eventId);
+
     const existing = db
       .prepare(
-        "SELECT id FROM registrations WHERE event_id = ? AND email_norm = ? AND status <> 'cancelled'"
+        `SELECT id FROM registrations
+         WHERE event_id = ? AND email_norm = ? AND status IN ('held', 'confirmed', 'waitlisted')`
       )
       .get(eventId, emailNorm);
     if (existing) {
@@ -346,20 +449,20 @@ export function signup(
       );
     }
 
-    const confirmed = countByStatus(db, eventId, "confirmed");
-    const status: RegistrationStatus = confirmed < event.capacity ? "confirmed" : "waitlisted";
+    const hasRoom = seatsTaken(db, eventId) < event.capacity;
+    const holdExpiresAt = now + holdDurationMs();
 
     const info = db
       .prepare(
-        `INSERT INTO registrations (event_id, name, email, email_norm, status, token_hash, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO registrations (event_id, name, email, email_norm, status, token_hash, created_at, hold_expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(eventId, name, email, emailNorm, status, tokenHash, now);
+      .run(eventId, name, email, emailNorm, hasRoom ? "held" : "waitlisted", tokenHash, now, hasRoom ? holdExpiresAt : null);
     const registrationId = Number(info.lastInsertRowid);
 
-    if (status === "confirmed") return { ok: true, status, registrationId, token };
+    if (hasRoom) return { ok: true, status: "held", holdExpiresAt, registrationId, token };
     const position = waitlistPosition(db, { event_id: eventId, created_at: now, id: registrationId });
-    return { ok: true, status, position, registrationId, token };
+    return { ok: true, status: "waitlisted", position, registrationId, token };
   });
 
   try {
@@ -383,47 +486,95 @@ export type RegistrationView = {
     status: RegistrationStatus;
     created_at: number;
     promoted_at: number | null;
+    hold_expires_at: number | null;
+    payment_method: PaymentMethod | null;
+    confirmed_at: number | null;
+    expired_at: number | null;
     cancelled_at: number | null;
   };
   position: number | null; // waitlist position, only when waitlisted
   event: EventSummary;
 };
 
-export function getRegistrationByToken(db: DB, token: string): RegistrationView | null {
+export function getRegistrationByToken(db: DB, token: string, now: number = Date.now()): RegistrationView | null {
   if (typeof token !== "string" || token === "") return null;
+  const tokenHash = hashToken(token);
+  const found = getRegByHash(db, tokenHash);
+  if (!found) return null;
+  refreshHolds(db, now, found.event_id);
+
   return db.transaction((): RegistrationView | null => {
-    const reg = db.prepare("SELECT * FROM registrations WHERE token_hash = ?").get(hashToken(token)) as
-      | RegistrationRow
-      | undefined;
-    if (!reg) return null;
-    const event = getSummary(db, reg.event_id)!;
+    const reg = getRegByHash(db, tokenHash)!;
+    const { token_hash: _hash, email_norm: _norm, event_id: _event, ...registration } = reg;
     return {
-      registration: {
-        id: reg.id,
-        name: reg.name,
-        email: reg.email,
-        status: reg.status,
-        created_at: reg.created_at,
-        promoted_at: reg.promoted_at,
-        cancelled_at: reg.cancelled_at,
-      },
+      registration,
       position: reg.status === "waitlisted" ? waitlistPosition(db, reg) : null,
-      event,
+      event: getSummary(db, reg.event_id)!,
     };
   })();
+}
+
+// ---------- Mock checkout ----------
+
+/**
+ * Finish checkout for a held seat with a mock payment method. Any valid choice
+ * succeeds at once: the seat becomes confirmed. No real payment, no card data.
+ * Expired holds are released first, so a hold that ran out cannot be paid.
+ */
+export function checkout(
+  db: DB,
+  token: string,
+  method: unknown,
+  now: number = Date.now()
+): { ok: true; method: PaymentMethod } | Failure {
+  if (typeof token !== "string" || token === "") return fail("invalid_token", "This link is not valid.");
+  if (!isPaymentMethod(method)) {
+    return fail("invalid_input", "Choose a payment method.", { method: "Choose a payment method." });
+  }
+  const tokenHash = hashToken(token);
+
+  return db
+    .transaction((): { ok: true; method: PaymentMethod } | Failure => {
+      const before = getRegByHash(db, tokenHash);
+      if (!before) return fail("invalid_token", "This link is not valid.");
+      releaseExpiredHolds(db, now, before.event_id);
+      const reg = getRegByHash(db, tokenHash)!;
+
+      switch (reg.status) {
+        case "held":
+          break;
+        case "expired":
+          return fail("hold_expired", "Your hold expired before checkout, so the seat went to the next person.");
+        case "confirmed":
+          return fail("not_held", "Your seat is already confirmed.");
+        case "waitlisted":
+          return fail("not_held", "You are still on the waitlist. Checkout opens when a seat is held for you.");
+        case "cancelled":
+          return fail("already_cancelled", "This signup was cancelled.");
+      }
+      const event = getEventRow(db, reg.event_id)!;
+      if (event.starts_at <= now) return fail("event_past", "This event has already started.");
+
+      db.prepare(
+        `UPDATE registrations SET status = 'confirmed', payment_method = ?, confirmed_at = ?, hold_expires_at = NULL
+         WHERE id = ? AND status = 'held'`
+      ).run(method, now, reg.id);
+      return { ok: true, method };
+    })
+    .immediate();
 }
 
 // ---------- Cancel (+ promote) ----------
 
 export type CancelSuccess = {
   ok: true;
-  wasStatus: "confirmed" | "waitlisted";
-  promoted: PublicAttendee[]; // who got the freed seat, if anyone
+  wasStatus: "held" | "confirmed" | "waitlisted";
+  promoted: { id: number; name: string }[]; // who got the freed seat, if anyone
 };
 
 /**
  * Cancel the registration that owns this token. In the SAME BEGIN IMMEDIATE
- * transaction, if a confirmed seat was freed, promote the first waitlisted person.
+ * transaction, if a seat was freed, give it to the first waitlisted person.
  * Either both happen or neither does.
  */
 export function cancel(db: DB, token: string, now: number = Date.now()): CancelSuccess | Failure {
@@ -432,20 +583,24 @@ export function cancel(db: DB, token: string, now: number = Date.now()): CancelS
 
   return db
     .transaction((): CancelSuccess | Failure => {
-      const reg = db.prepare("SELECT * FROM registrations WHERE token_hash = ?").get(tokenHash) as
-        | RegistrationRow
-        | undefined;
-      if (!reg) return fail("invalid_token", "This link is not valid.");
+      const before = getRegByHash(db, tokenHash);
+      if (!before) return fail("invalid_token", "This link is not valid.");
+      releaseExpiredHolds(db, now, before.event_id);
+      const reg = getRegByHash(db, tokenHash)!;
+
       if (reg.status === "cancelled") return fail("already_cancelled", "This signup was already cancelled.");
+      if (reg.status === "expired") return fail("hold_expired", "This hold already expired, so there is nothing to cancel.");
 
       const event = getEventRow(db, reg.event_id)!;
       if (event.starts_at <= now) {
         return fail("event_past", "This event has already started, so it can no longer be cancelled here.");
       }
 
-      db.prepare("UPDATE registrations SET status = 'cancelled', cancelled_at = ? WHERE id = ?").run(now, reg.id);
+      db.prepare(
+        "UPDATE registrations SET status = 'cancelled', cancelled_at = ?, hold_expires_at = NULL WHERE id = ?"
+      ).run(now, reg.id);
 
-      const promoted = reg.status === "confirmed" ? fillFreeSeats(db, event, now) : [];
+      const promoted = reg.status === "waitlisted" ? [] : fillFreeSeats(db, event, now);
       return { ok: true, wasStatus: reg.status, promoted };
     })
     .immediate();
