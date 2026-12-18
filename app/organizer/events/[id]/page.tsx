@@ -4,7 +4,7 @@ import { connection } from "next/server";
 import { getEventOrganizer, PAYMENT_METHODS, type OrganizerAttendee } from "@/lib/booking";
 import { getDb } from "@/lib/db";
 import { formatDateTime, parseId } from "@/lib/format";
-import { AutoRefresh } from "@/app/components/auto-refresh";
+import { LiveRefresh } from "@/app/components/live-refresh";
 import { SeatStats } from "@/app/components/seat-stats";
 
 function StatusCell({ r }: { r: OrganizerAttendee }) {
@@ -43,7 +43,7 @@ export default async function OrganizerEventPage({
 
   return (
     <>
-      <AutoRefresh />
+      <LiveRefresh eventId={event.id} />
       <p>
         <Link href="/organizer">← All events</Link>
       </p>

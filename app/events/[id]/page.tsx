@@ -3,7 +3,7 @@ import { connection } from "next/server";
 import { getEventPublic, holdDurationMs } from "@/lib/booking";
 import { getDb } from "@/lib/db";
 import { formatDateTime, parseId } from "@/lib/format";
-import { AutoRefresh } from "@/app/components/auto-refresh";
+import { LiveRefresh } from "@/app/components/live-refresh";
 import { SeatStats } from "@/app/components/seat-stats";
 import { SignupForm } from "./signup-form";
 
@@ -17,7 +17,7 @@ export default async function EventPage({ params }: { params: Promise<{ id: stri
 
   return (
     <>
-      <AutoRefresh />
+      <LiveRefresh eventId={event.id} />
       <h1>{event.title}</h1>
       <p className="muted">{formatDateTime(event.starts_at)}</p>
       <SeatStats event={event} />

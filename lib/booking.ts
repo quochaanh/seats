@@ -16,9 +16,15 @@
 // first commits, then reads the updated count. So "check seats left" and "take a
 // seat" can never interleave across connections.
 //
-// Hold expiry is applied lazily, with no background worker: every read or write of
-// an event first releases its expired holds and promotes from the waitlist, in a
-// write transaction. Reads that find nothing expired stay read-only.
+// Hold expiry: every read or write of an event first releases its expired holds and
+// promotes from the waitlist, in a write transaction (reads that find nothing expired
+// stay read-only). That lazy step is what guarantees correctness. On top of it,
+// lib/live.ts runs an in-process timer that calls releaseExpiredHolds() right when
+// the next hold expires, so promotion happens on time even if nobody is reading.
+//
+// Change notifications: after a write commits, listeners registered with
+// onBookingChange() get the affected event id (lib/live.ts pushes it to browsers
+// over Server-Sent Events). Nothing is announced for a rolled-back transaction.
 //
 // Note: only erasable TypeScript syntax is used (no enums/namespaces), and the
 // only import from ./db is type-only, so the concurrency test can load this file
@@ -167,6 +173,50 @@ function parseCapacity(v: unknown): number | null {
   return null;
 }
 
+// ---------- Change notifications ----------
+
+type ChangeListener = (eventId: number) => void;
+const listeners = new Set<ChangeListener>();
+// Event ids changed by the current write transaction; announced only after commit.
+const pendingChanges = new Set<number>();
+
+/** Subscribe to "event X changed" after each committed write. Returns an unsubscribe function. */
+export function onBookingChange(listener: ChangeListener): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function markChanged(eventId: number): void {
+  pendingChanges.add(eventId);
+}
+
+function flushChanges(): void {
+  const ids = [...pendingChanges];
+  pendingChanges.clear();
+  for (const id of ids) {
+    for (const listener of listeners) {
+      try {
+        listener(id);
+      } catch {
+        // A broken listener must never break booking.
+      }
+    }
+  }
+}
+
+/** Run `fn` in BEGIN IMMEDIATE; announce changes only if it commits. */
+function writeTx<T>(db: DB, fn: () => T): T {
+  pendingChanges.clear();
+  try {
+    const result = db.transaction(fn).immediate();
+    flushChanges();
+    return result;
+  } catch (err) {
+    pendingChanges.clear(); // rolled back: nothing changed
+    throw err;
+  }
+}
+
 // ---------- Internal queries (writes must run inside a transaction) ----------
 
 function getEventRow(db: DB, eventId: number): EventRow | undefined {
@@ -220,6 +270,7 @@ function fillFreeSeats(db: DB, event: EventRow, now: number): { id: number; name
     const first = next.get(event.id) as { id: number; name: string } | undefined;
     if (!first) break;
     promote.run(now, now + holdDurationMs(), first.id);
+    markChanged(event.id);
     promoted.push(first);
     free--;
   }
@@ -230,7 +281,7 @@ function fillFreeSeats(db: DB, event: EventRow, now: number): { id: number; name
  * Expire holds whose time is up and pass the seats on to the waitlist (FIFO).
  * Must run inside a write transaction. `eventId` limits the work to one event.
  */
-function releaseExpiredHolds(db: DB, now: number, eventId?: number): void {
+function expireHoldsInTx(db: DB, now: number, eventId?: number): void {
   const events = (
     eventId === undefined
       ? db
@@ -250,15 +301,17 @@ function releaseExpiredHolds(db: DB, now: number, eventId?: number): void {
   );
   for (const { event_id } of events) {
     expire.run(now, event_id, now);
+    markChanged(event_id);
     fillFreeSeats(db, getEventRow(db, event_id)!, now);
   }
 }
 
 /**
- * For read paths: if any hold has expired, release it in a short BEGIN IMMEDIATE
- * transaction. If nothing has expired (the usual case), no write lock is taken.
+ * Release expired holds (all events, or one). Called by every read path and by the
+ * expiry timer in lib/live.ts. If nothing has expired (the usual case) it only reads;
+ * otherwise it runs one short BEGIN IMMEDIATE transaction.
  */
-function refreshHolds(db: DB, now: number, eventId?: number): void {
+export function releaseExpiredHolds(db: DB, now: number = Date.now(), eventId?: number): void {
   const due =
     eventId === undefined
       ? db.prepare("SELECT 1 FROM registrations WHERE status = 'held' AND hold_expires_at <= ? LIMIT 1").get(now)
@@ -267,7 +320,15 @@ function refreshHolds(db: DB, now: number, eventId?: number): void {
             "SELECT 1 FROM registrations WHERE event_id = ? AND status = 'held' AND hold_expires_at <= ? LIMIT 1"
           )
           .get(eventId, now);
-  if (due) db.transaction(() => releaseExpiredHolds(db, now, eventId)).immediate();
+  if (due) writeTx(db, () => expireHoldsInTx(db, now, eventId));
+}
+
+/** Earliest hold expiry still pending (any event), or null. Used to schedule the expiry timer. */
+export function nextHoldExpiry(db: DB): number | null {
+  const row = db.prepare("SELECT MIN(hold_expires_at) AS t FROM registrations WHERE status = 'held'").get() as {
+    t: number | null;
+  };
+  return row.t;
 }
 
 // ---------- Events ----------
@@ -300,7 +361,10 @@ export function createEvent(
   const info = db
     .prepare("INSERT INTO events (title, starts_at, capacity, created_at) VALUES (?, ?, ?, ?)")
     .run(title, startsAt, capacity, now);
-  return { ok: true, event: getEventRow(db, Number(info.lastInsertRowid))! };
+  const event = getEventRow(db, Number(info.lastInsertRowid))!;
+  markChanged(event.id);
+  flushChanges();
+  return { ok: true, event };
 }
 
 const SUMMARY_SELECT = `
@@ -321,7 +385,7 @@ function toSummary(row: SummaryRow): EventSummary {
 /** Events with counts, soonest first. `upcomingOnly` hides events that already started. */
 export function listEvents(db: DB, opts: { upcomingOnly?: boolean; now?: number } = {}): EventSummary[] {
   const now = opts.now ?? Date.now();
-  refreshHolds(db, now);
+  releaseExpiredHolds(db, now);
   const rows = opts.upcomingOnly
     ? db.prepare(`${SUMMARY_SELECT} WHERE e.starts_at > ? ORDER BY e.starts_at, e.id`).all(now)
     : db.prepare(`${SUMMARY_SELECT} ORDER BY e.starts_at, e.id`).all();
@@ -339,7 +403,7 @@ export function getEventPublic(
   eventId: number,
   now: number = Date.now()
 ): { event: EventSummary; attendees: PublicAttendee[]; waitlist: PublicWaitlistEntry[] } | null {
-  refreshHolds(db, now, eventId);
+  releaseExpiredHolds(db, now, eventId);
   // One read transaction so counts and lists come from the same snapshot.
   return db.transaction(() => {
     const event = getSummary(db, eventId);
@@ -368,7 +432,7 @@ export function getEventOrganizer(
   eventId: number,
   now: number = Date.now()
 ): { event: EventSummary; attendees: OrganizerAttendee[]; waitlist: OrganizerWaitlistEntry[] } | null {
-  refreshHolds(db, now, eventId);
+  releaseExpiredHolds(db, now, eventId);
   return db.transaction(() => {
     const event = getSummary(db, eventId);
     if (!event) return null;
@@ -429,12 +493,12 @@ export function signup(
   const token = newToken();
   const tokenHash = hashToken(token);
 
-  const run = db.transaction((): SignupSuccess | Failure => {
+  const run = (): SignupSuccess | Failure => {
     const event = getEventRow(db, eventId);
     if (!event) return fail("not_found", "This event does not exist.");
     if (event.starts_at <= now) return fail("event_past", "This event has already started, so signups are closed.");
 
-    releaseExpiredHolds(db, now, eventId);
+    expireHoldsInTx(db, now, eventId);
 
     const existing = db
       .prepare(
@@ -459,14 +523,15 @@ export function signup(
       )
       .run(eventId, name, email, emailNorm, hasRoom ? "held" : "waitlisted", tokenHash, now, hasRoom ? holdExpiresAt : null);
     const registrationId = Number(info.lastInsertRowid);
+    markChanged(eventId);
 
     if (hasRoom) return { ok: true, status: "held", holdExpiresAt, registrationId, token };
     const position = waitlistPosition(db, { event_id: eventId, created_at: now, id: registrationId });
     return { ok: true, status: "waitlisted", position, registrationId, token };
-  });
+  };
 
   try {
-    return run.immediate();
+    return writeTx(db, run);
   } catch (err) {
     // Backstop: the partial unique index rejected a duplicate we somehow missed.
     if (err instanceof Error && "code" in err && (err as { code: string }).code === "SQLITE_CONSTRAINT_UNIQUE") {
@@ -501,7 +566,7 @@ export function getRegistrationByToken(db: DB, token: string, now: number = Date
   const tokenHash = hashToken(token);
   const found = getRegByHash(db, tokenHash);
   if (!found) return null;
-  refreshHolds(db, now, found.event_id);
+  releaseExpiredHolds(db, now, found.event_id);
 
   return db.transaction((): RegistrationView | null => {
     const reg = getRegByHash(db, tokenHash)!;
@@ -533,11 +598,10 @@ export function checkout(
   }
   const tokenHash = hashToken(token);
 
-  return db
-    .transaction((): { ok: true; method: PaymentMethod } | Failure => {
+  return writeTx(db, (): { ok: true; method: PaymentMethod } | Failure => {
       const before = getRegByHash(db, tokenHash);
       if (!before) return fail("invalid_token", "This link is not valid.");
-      releaseExpiredHolds(db, now, before.event_id);
+      expireHoldsInTx(db, now, before.event_id);
       const reg = getRegByHash(db, tokenHash)!;
 
       switch (reg.status) {
@@ -559,9 +623,9 @@ export function checkout(
         `UPDATE registrations SET status = 'confirmed', payment_method = ?, confirmed_at = ?, hold_expires_at = NULL
          WHERE id = ? AND status = 'held'`
       ).run(method, now, reg.id);
+      markChanged(reg.event_id);
       return { ok: true, method };
-    })
-    .immediate();
+    });
 }
 
 // ---------- Cancel (+ promote) ----------
@@ -581,11 +645,10 @@ export function cancel(db: DB, token: string, now: number = Date.now()): CancelS
   if (typeof token !== "string" || token === "") return fail("invalid_token", "This link is not valid.");
   const tokenHash = hashToken(token);
 
-  return db
-    .transaction((): CancelSuccess | Failure => {
+  return writeTx(db, (): CancelSuccess | Failure => {
       const before = getRegByHash(db, tokenHash);
       if (!before) return fail("invalid_token", "This link is not valid.");
-      releaseExpiredHolds(db, now, before.event_id);
+      expireHoldsInTx(db, now, before.event_id);
       const reg = getRegByHash(db, tokenHash)!;
 
       if (reg.status === "cancelled") return fail("already_cancelled", "This signup was already cancelled.");
@@ -599,9 +662,9 @@ export function cancel(db: DB, token: string, now: number = Date.now()): CancelS
       db.prepare(
         "UPDATE registrations SET status = 'cancelled', cancelled_at = ?, hold_expires_at = NULL WHERE id = ?"
       ).run(now, reg.id);
+      markChanged(reg.event_id);
 
       const promoted = reg.status === "waitlisted" ? [] : fillFreeSeats(db, event, now);
       return { ok: true, wasStatus: reg.status, promoted };
-    })
-    .immediate();
+    });
 }

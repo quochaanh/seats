@@ -52,7 +52,7 @@ Start with `SEATS_HOLD_SECONDS=30 npm run dev` to see expiry quickly.
 | --- | --- | --- |
 | `/` | Public | Upcoming events with "Full" / "N seats left" and number waiting |
 | `/events/[id]` | Public | Title, date/time, "X / Y seats taken", seats left, Full badge, number waiting, attendee names (with a "seat held" tag while checkout is pending), waitlist in order, signup form |
-| `/r/[token]` | Token holder | Signup result and personal status (held with countdown / confirmed / waitlisted #N / expired / cancelled), mock checkout, private link, Cancel. Polls every 5 s |
+| `/r/[token]` | Token holder | Signup result and personal status (held with countdown / confirmed / waitlisted #N / expired / cancelled), mock checkout, private link, Cancel. Updates live |
 | `/organizer` | Organizer (no login) | All events with taken / capacity, confirmed, held and waiting; create event |
 | `/organizer/events/[id]` | Organizer (no login) | Seat holders with emails, signup times, status (held until… / confirmed) and payment method; waitlist with emails; who was promoted and when |
 
@@ -61,6 +61,7 @@ Start with `SEATS_HOLD_SECONDS=30 npm run dev` to see expiry quickly.
 - `lib/booking.ts`: **all** booking rules (validation, signup, seat holds and their expiry, mock checkout, waitlist position, cancel + promotion, read models). No UI code. Every function takes the DB handle first and an optional `now`, so tests can pass a temp DB and control time.
 - `lib/db.ts`: opens SQLite (WAL, foreign keys, `busy_timeout`) and applies `db/schema.sql`.
 - `db/schema.sql`: tables, a partial unique index for "one active signup per email per event", and an index for FIFO reads.
+- `lib/live.ts`: in-process pub/sub for live updates and the hold expiry timer. `app/api/live/route.ts` streams it to browsers as Server-Sent Events.
 - `app/actions.ts`: thin server actions. They read the form, call `lib/booking.ts`, and redirect or return the error.
 - `scripts/init-db.mjs`: schema + seed, used by `predev` and `reset`.
 
@@ -84,14 +85,14 @@ Start with `SEATS_HOLD_SECONDS=30 npm run dev` to see expiry quickly.
 - **Private link authorization.** A 32-byte random token is created on signup and returned once; only its SHA-256 hash is stored. Status and cancel both require the token. Knowing someone's email is not enough. The status page sets a `no-referrer` referrer policy (meta tag) and `noindex`, because the URL contains the token. Trade-off: if someone loses the link they cannot recover it (no email sending in this version).
 - **Result screen = status page.** After signup the server redirects to `/r/<token>?new=1`, which shows one outcome headline and a highlighted "Keep this link" box. One page to build and test, and the user lands on the URL they must keep.
 - **Public vs organizer data are separate functions.** `getEventPublic` never selects email, so the public page cannot leak it by accident. A test checks this. `getEventOrganizer` includes emails.
-- **Polling, not websockets.** `router.refresh()` every 5 s while the tab is visible, on the status page and the event pages. Simple, and good enough at this scale.
+- **Live updates with Server-Sent Events.** Every page (event list, event page, status page, organizer pages) opens an `EventSource` to `/api/live`. After a write commits, `lib/booking.ts` announces "event X changed"; `lib/live.ts` pushes a bare `change` ping to that event's subscribers, and the page re-renders through its normal server path (`router.refresh()`). Pings carry no data, so the private status page never leaks anything to other listeners. Why SSE and not polling: with seat holds, every second of delay is taken from the person holding the seat (measured: a promotion reaches the open page in the same second). Why not websockets: updates only flow server → browser, and SSE is plain HTTP with built-in reconnect, no extra dependency. Trade-offs: the pub/sub is in-process memory, so it works for one server process; several instances would need Redis pub/sub or Postgres `LISTEN/NOTIFY`. Each open tab holds one connection (browsers allow about 6 per host over HTTP/1.1). If the stream drops, the page falls back to a 10 s poll and refreshes once when it reconnects.
 - **Seat hold expiry is lazy** and lives in the same module and transactions as everything else (details in [Extra feature](#extra-feature-seat-hold--mock-checkout)).
 - **Results, not exceptions.** Booking functions return `{ ok: true, ... }` or `{ ok: false, error, message, fieldErrors }`, so each UI screen maps cleanly to exactly one outcome.
 - **No extra dependencies.** Plain CSS, no ORM, no validation library, no TS runner (the seed script is plain `.mjs`).
 
 ## Tests
 
-`tests/booking.test.ts` runs against `lib/booking.ts` with a fresh temporary SQLite file per test.
+`tests/booking.test.ts` and `tests/live.test.ts` run against `lib/booking.ts` (and `lib/live.ts`) with a fresh temporary SQLite file per test.
 
 | Test | Why it was chosen |
 | --- | --- |
@@ -103,6 +104,7 @@ Start with `SEATS_HOLD_SECONDS=30 npm run dev` to see expiry quickly.
 | Extra feature: an expired hold is released to the next waitlisted person in FIFO order | Checks the lazy expiry: nothing changes 1 ms before expiry; at expiry a plain *read* releases the hold, the first waitlisted person (not the second) gets a fresh hold, positions shift, the expired person can no longer check out, and the promoted person can. |
 | Extra feature: expiry runs before a new signup; unknown payment method rejected | A seat freed by an expired hold must go to the waitlist, not to a newcomer who happens to sign up first. Checkout accepts only the known mock methods, and only once. |
 | Extra: validation, past event, re-signup after cancel, no emails in public view | Cheap tests for the server-side rules and the privacy rule. |
+| Real-time (`tests/live.test.ts`): changes are announced only after a commit; the expiry timer promotes on time with no page reads | Live pages refresh on these announcements, so a missed one means a stale screen and a spurious one means wasted refreshes. The timer test uses fake timers: nothing happens before expiry, then the next person is promoted and subscribers are pushed, without any read triggering the lazy path. Disabling the timer makes it fail. |
 
 ## Extra feature: seat hold + mock checkout
 
@@ -110,10 +112,14 @@ Start with `SEATS_HOLD_SECONDS=30 npm run dev` to see expiry quickly.
 
 **Why this feature.** Without it, a seat given by automatic promotion can go to someone who no longer wants it or never checks their page. The seat then sits unused while others wait. A hold with a deadline makes promotion fair and self-correcting: seats keep moving down the waitlist until someone actually commits. It also exercises the same correctness core as the brief (one transactional module, FIFO, no overselling) and adds time-based state, which is a realistic next step for a ticketing flow (reserve → pay).
 
-**How expiry works (no background worker).** Every read or write of an event first runs `releaseExpiredHolds` inside a `BEGIN IMMEDIATE` transaction: held rows past their expiry become `expired`, and free seats are filled from the waitlist in FIFO order. Read paths check cheaply first and only take the write lock when something actually expired. Because the status page polls every 5 s and the countdown refreshes the page when it reaches zero, expiry shows up within seconds while anyone is looking.
+**How expiry works.** Two layers, both in the same transactional code:
+1. *On time:* `lib/live.ts` keeps one in-process timer set for the earliest pending hold. When it fires, it calls `releaseExpiredHolds`: held rows past their expiry become `expired`, free seats go to the waitlist in FIFO order, and the change is pushed to open pages. Measured locally: hold ended 09:44:58.637, next person promoted 09:44:58.688, with no page of the expired person open.
+2. *Always correct (lazy):* every read or write of an event first runs the same release inside `BEGIN IMMEDIATE`, so even if the timer is lost (server restart, dev hot reload), nobody can ever see or use an expired hold. Read paths check cheaply first and only take the write lock when something actually expired.
+
+No separate worker process is needed; the timer lives in the web server process.
 
 **Trade-offs and decisions.**
-- *Lazy expiry* needs no extra process and is easy to test (pass `now`). The cost is that if nobody opens the event, an expired seat is only released on the next read or write. That is fine here, because nothing else can use that seat in the meantime. Emails or notifications would need a scheduled job.
+- *Timer + lazy check* instead of a job queue: no extra process, easy to test (pass `now`, or fake timers). The lazy check is the source of truth; the timer only makes it happen on time. With several server instances, each would run its own timer; that is still safe because the release runs in a transaction and is idempotent.
 - *A promoted person's hold starts when the promotion is applied*, not when the previous hold technically ran out, so they always get the full window.
 - *Expiry runs before signup*, so a freed seat goes to the waitlist first, never to a newcomer who jumps the queue.
 - *Seats are counted as `held + confirmed`*: the capacity invariant and the concurrency test cover both.
@@ -126,7 +132,7 @@ Start with `SEATS_HOLD_SECONDS=30 npm run dev` to see expiry quickly.
 - **Email confirmation and link recovery:** verify the address and email the private link, so a lost link can be recovered.
 - **Rate limiting / bot protection** on signup.
 - Edit or delete events, change capacity (raising capacity should promote from the waitlist in the same transaction), close signups manually.
-- Notify people when they are promoted (email), instead of relying on them checking the page. With holds this matters more: a notified person can confirm before the hold runs out. That would also need a small scheduled job, so expiry does not wait for the next page view.
+- Notify people when they are promoted (email), instead of relying on them having the page open. With holds this matters most: live updates only reach people who are looking, so someone who closed the tab can lose a promoted seat without knowing.
 - Real payment (e.g. a payment provider's checkout with webhooks), refunds on cancel, and showing the price.
 - Timezone per event, shown in the viewer's timezone.
 - Pagination for very large lists; end-to-end browser tests (Playwright).

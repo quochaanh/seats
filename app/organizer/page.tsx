@@ -3,6 +3,7 @@ import { connection } from "next/server";
 import { listEvents } from "@/lib/booking";
 import { getDb } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
+import { LiveRefresh } from "@/app/components/live-refresh";
 import { SeatBadge } from "@/app/components/seat-stats";
 import { CreateEventForm } from "./create-event-form";
 
@@ -13,6 +14,7 @@ export default async function OrganizerPage() {
 
   return (
     <>
+      <LiveRefresh />
       <p className="alert alert-warn">Demo only: the organizer area has no login. Anyone can open it.</p>
       <h1>Organizer</h1>
 

@@ -3,6 +3,7 @@ import { connection } from "next/server";
 import { listEvents } from "@/lib/booking";
 import { getDb } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
+import { LiveRefresh } from "./components/live-refresh";
 import { SeatBadge } from "./components/seat-stats";
 
 export default async function Home() {
@@ -11,6 +12,7 @@ export default async function Home() {
 
   return (
     <>
+      <LiveRefresh />
       <h1>Upcoming events</h1>
       {events.length === 0 ? (
         <p className="muted">

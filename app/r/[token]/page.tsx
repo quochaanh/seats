@@ -5,7 +5,7 @@ import { connection } from "next/server";
 import { getRegistrationByToken, PAYMENT_METHODS } from "@/lib/booking";
 import { getDb } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
-import { AutoRefresh } from "@/app/components/auto-refresh";
+import { LiveRefresh } from "@/app/components/live-refresh";
 import { CopyLink } from "@/app/components/copy-link";
 import { Countdown } from "@/app/components/countdown";
 import { CancelButton } from "./cancel-button";
@@ -64,7 +64,7 @@ export default async function StatusPage({
 
   return (
     <>
-      {active && !isPast && <AutoRefresh />}
+      {active && !isPast && <LiveRefresh eventId={event.id} />}
 
       <section className={`card result result-${tone}`}>
         <h1>{headline}</h1>
@@ -95,7 +95,7 @@ export default async function StatusPage({
         {reg.status === "waitlisted" && (
           <p className="muted">
             When a seat frees up, the first person on the waitlist gets it and has a few minutes to
-            confirm. This page updates by itself.
+            confirm. This page updates live.
           </p>
         )}
         {reg.status === "expired" && (

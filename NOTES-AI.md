@@ -47,5 +47,22 @@ Short log of places where the AI assistant was unsure, made an assumption, or wa
 - Schema change: added `PRAGMA user_version = 2` to `schema.sql`; `init-db.mjs` recreates an older local demo DB automatically. This avoids a confusing crash when someone pulls the change over an old `data/seats.db`.
 - Gotcha I hit: the checkout form is a client component and must not import `lib/booking.ts` (it imports `node:crypto`), so the server page passes the payment methods to it as props.
 - Re-ran the "break it on purpose" check on the new code: without a transaction the concurrency test fails (8 seats given for 3); with deferred `BEGIN` it fails with `database is locked`.
+- Production build: Next printed "Dynamic filesystem access causes tracing of the whole project" because `lib/db.ts` builds paths from `process.cwd()`. Added `/* turbopackIgnore: true */` hints there; the warning is gone and `npm run build` + `next start` serve all pages.
+- Correction: in chat I first reported 13 tests after step 5; the real count is 12 (9 earlier + 3 new).
 - Checked by hand in Chrome with `SEATS_HOLD_SECONDS=20`: A's hold counted down and expired; B (waitlisted, in another tab) was promoted automatically with a fresh countdown; B picked "Card" → confirmed; A's page showed "Your seat hold expired"; organizer pages showed taken / confirmed / held / waiting and the payment method. No console errors.
 - Not covered by the browser check: the organizer "Held" badge while a hold is live (covered by code review only).
+
+## Rejected by the user: "keep polling" → real-time updates
+- **What the AI said:** it claimed the brief allowed "simple polling, no websockets", and recommended keeping 5-second polling and only polishing two small gaps.
+- **Why that was wrong / not good enough:**
+  1. The claim was inaccurate. The MOVIQ brief (PDF) says nothing about real-time, polling or websockets. That line came from the user's own working prompt, and only for the status page. The AI presented it as a requirement from the assessment without checking the source.
+  2. Polling works badly with the seat-hold feature. A promoted person only learns about their hold on the next poll (up to 5 s late, or never if the tab is in the background), and expiry only happens when someone reads the event. With a time-limited hold, those seconds belong to the person holding the seat.
+- **What we do instead:** push updates with Server-Sent Events (no extra dependency). Every committed booking change notifies open pages of that event, which re-render at once. A server-side timer releases each hold right when it expires, so the next person is promoted on time even if nobody has a page open. Lazy expiry on read/write stays as the safety net.
+- **Lesson:** check claims about the requirements against the original document before using them to justify a design choice.
+
+## Real-time with Server-Sent Events
+- Design: `lib/booking.ts` collects the changed event ids during a write transaction and announces them only after commit (`writeTx`); a rollback announces nothing. `lib/live.ts` turns that into SSE pings and runs one in-process timer for the earliest hold expiry. The lazy release on read/write is still the source of truth.
+- Pings carry no data on purpose: anyone can open `/api/live?event=1`, so it must not reveal names or emails; pages re-render through their own authorized server path.
+- Bug caught in my own first version: the listener captured the DB handle from the first `startLive()` call. Harmless in the app (one DB), but wrong with a fresh DB per test. Fixed by keeping the current DB in shared state.
+- Verified: (1) with the timer disabled, the new timer test fails; (2) live run with `SEATS_HOLD_SECONDS=20` and nobody viewing the expired person's page: hold ended 09:44:58.637, next person promoted 09:44:58.688, SSE `change` received in the same second, and the waitlisted tab switched to "A seat opened up" by itself.
+- `npm run build` lists `/api/live` as a dynamic route; no build warnings from the project.
